@@ -72,7 +72,13 @@ const ShaderHooks& Hooks() {
     return g_shader_hooks ? *g_shader_hooks : plain;
 }
 
-std::string Common() { return kCommonHead + Hooks().Constants() + kCommonTail; }
+std::string Common() {
+    std::string source = kCommonHead + Hooks().Constants() + kCommonTail;
+#ifdef NGB_VR
+    source.insert(source.rfind("};"), "    float4 eyeRaster;\n");
+#endif
+    return source;
+}
 
 // vertex programs
 
@@ -674,12 +680,164 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
     return k;
 }
 
-std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode) {
+#ifdef NGB_VR
+VertexPositionCapture AnalyzeVertexPosition(const std::vector<uint32_t>& prog) {
+    size_t end = 0;
+    for (; end + 4 <= prog.size(); end += 4) if (prog[end + 3] & 1) break;
+    if (end + 4 > prog.size()) return {-1, "unterminated-program"};
+    if (end < 8) return {-1, "no-viewport-tail"};
+    Tok mad{&prog[end]};
+    auto output = [](const Tok& k) {
+        return k.f(3, 12, 4) == 14 && k.f(3, 11, 1) && k.f(3, 3, 8) == 0 && !k.f(3, 2, 1);
+    };
+    auto xyz = [](const Tok& k, int operand, const char* expected) {
+        const auto value = Src(k, operand, 0);
+        const std::string match = expected;
+        return value.size() == match.size() && value.compare(0, value.size() - 2, match, 0, match.size() - 2) == 0;
+    };
+    int reciprocalLane=-1;
+    for (int lane=0;lane<4;++lane)
+        if (xyz(mad,1,F("((R1).%c%c%c%c)","xyzw"[lane],"xyzw"[lane],"xyzw"[lane],"xyzw"[lane]).c_str())) reciprocalLane=lane;
+    if (mad.f(1,21,4) != 4 || mad.f(1,25,3) || mad.f(1,13,8) != 59 || !output(mad) ||
+        mad.f(3,1,1) || mad.f(3,24,4) || mad.f(3,16,4) ||
+        !xyz(mad,0,"((oPos).xyzw)") || reciprocalLane<0 || !xyz(mad,2,"((c[59]).xyzw)"))
+        return {-1, "unrecognized-viewport-tail"};
+    const unsigned reciprocalMask=8u>>reciprocalLane;
+    size_t capture = end;
+    bool reciprocal = false;
+    // The title schedules lighting and projected UV writes between scale and
+    // divide. Follow the position and reciprocal registers through that gap.
+    for (size_t n = 0; n < end; n += 4) {
+        Tok k{&prog[n]};
+        const auto mac = k.f(1,21,4), ilu = k.f(1,25,3), r = k.f(3,20,4);
+        const bool writesPos = (mac && mac != 13 && r == 12 && k.f(3,24,4)) ||
+            (ilu && !mac && r == 12 && k.f(3,16,4)) ||
+            (k.f(3,11,1) && k.f(3,3,8) == 0 && k.f(3,12,4));
+        const bool scale = mac == 2 && k.f(1,13,8) == 58 && output(k) && !k.f(3,1,1) &&
+            !k.f(3,24,4) && xyz(k,0,"((oPos).xyzw)") && xyz(k,1,"((c[58]).xyzw)");
+        if (scale) { capture = n; reciprocal = false; }
+        else if (writesPos && capture != end) return {-1, "position-written-after-viewport-scale"};
+        if (capture == end) continue;
+        if (mac && mac != 13 && !ilu && r == 1 && (k.f(3,24,4) & reciprocalMask)) reciprocal = false;
+        if (ilu && (mac || r == 1) && (k.f(3,16,4) & reciprocalMask))
+            reciprocal = ilu == 3 && Src(k,2,0) == "((oPos).wwww)";
+    }
+    if (capture == end || !reciprocal) return {-1, "unrecognized-viewport-reciprocal"};
+    // Follow complete DP4 positions through temporary registers and MOVs. The
+    // effect program also derives normalized screen coordinates from that same
+    // position; keep this provenance separate from its viewport reciprocal.
+    enum Kind { Unknown, Clip, Reciprocal, Ndc, Shifted, Screen };
+    struct Value {
+        unsigned written = 0;
+        int matrix[4] = {-1,-1,-1,-1};
+        std::string source[4];
+        int reciprocalBase[4] = {-1,-1,-1,-1};
+        std::string reciprocalBasis[4];
+        Kind kind = Unknown;
+        int base = -1, offset = -1, scale = -1;
+        std::string basis;
+    };
+    Value registers[13], texture[4], position;
+    auto classify = [](Value value) {
+        int base = value.matrix[0];
+        for (int lane=0;lane<4;++lane)
+            if (value.matrix[lane] != base+lane || value.source[lane] != value.source[0]) return value;
+        if (base >= 0) { value.kind=Clip; value.base=base; value.basis=value.source[0]; }
+        return value;
+    };
+    auto read = [&](const std::string& source) {
+        for (int r=0;r<13;++r) {
+            if (source == "((" + RegDest(r) + ").xyzw)") return classify(registers[r]);
+            for (int lane=0;lane<4;++lane)
+                if (source==F("((%s).%c%c%c%c)",RegDest(r).c_str(),"xyzw"[lane],"xyzw"[lane],"xyzw"[lane],"xyzw"[lane]) &&
+                    registers[r].reciprocalBase[lane]>=0) {
+                    Value scalar; scalar.written=15; scalar.kind=Reciprocal;
+                    scalar.base=registers[r].reciprocalBase[lane]; scalar.basis=registers[r].reciprocalBasis[lane];
+                    return scalar;
+                }
+        }
+        Value unknown; unknown.written=15; return unknown;
+    };
+    auto write = [](Value& to, unsigned mask, const Value& value) {
+        if (!mask) return;
+        to.written = (to.written & ~mask) | (value.written & mask);
+        for (int lane=0;lane<4;++lane) if (mask & (8u>>lane)) {
+            to.matrix[lane]=value.matrix[lane]; to.source[lane]=value.source[lane];
+            to.reciprocalBase[lane]=value.reciprocalBase[lane]; to.reciprocalBasis[lane]=value.reciprocalBasis[lane];
+        }
+        to.kind=mask==15 ? value.kind : Unknown;
+        to.base=value.base; to.basis=value.basis; to.offset=value.offset; to.scale=value.scale;
+    };
+    for (size_t n=0;n<=end;n+=4) {
+        if (n==capture) position=classify(registers[12]);
+        Tok k{&prog[n]};
+        const auto mac=k.f(1,21,4), ilu=k.f(1,25,3), r=k.f(3,20,4);
+        const auto ca=k.f(1,13,8);
+        const auto a=Src(k,0,0xffff), b=Src(k,1,0xffff), c=Src(k,2,0xffff);
+        const auto va=read(a), vb=read(b), vc=read(c);
+        Value mr, ir; mr.written=ir.written=15;
+        const auto constant=F("((c[%u]).xyzw)",ca);
+        if (mac==1) mr=va;
+        if (mac==7 && !k.f(3,1,1) && b==constant) {
+            for (int lane=0;lane<4;++lane) { mr.matrix[lane]=int(ca); mr.source[lane]=a; }
+        }
+        if (mac==2 && va.kind==Clip && vb.kind==Reciprocal && va.base==vb.base && va.basis==vb.basis) {
+            mr.kind=Ndc; mr.base=va.base; mr.basis=va.basis;
+        }
+        if (mac==3 && !k.f(3,1,1)) {
+            const auto& ndc=a==constant ? vc : va;
+            if ((a==constant || c==constant) && ndc.kind==Ndc) {
+                mr.kind=Shifted; mr.base=ndc.base; mr.basis=ndc.basis; mr.offset=int(ca);
+            }
+        }
+        if (mac==2 && !k.f(3,1,1)) {
+            const auto& shifted=a==constant ? vb : va;
+            if ((a==constant || b==constant) && shifted.kind==Shifted) {
+                mr.kind=Screen; mr.base=shifted.base; mr.basis=shifted.basis; mr.offset=shifted.offset; mr.scale=int(ca);
+            }
+        }
+        if (ilu==1) ir=read(c);
+        if (ilu==2) for (int from=0;from<13;++from)
+            if (c=="((" + RegDest(from) + ").wwww)") {
+                const auto clip=classify(registers[from]);
+                if (clip.kind==Clip) {
+                    ir.kind=Reciprocal; ir.base=clip.base; ir.basis=clip.basis;
+                    for (int lane=0;lane<4;++lane) { ir.reciprocalBase[lane]=clip.base; ir.reciprocalBasis[lane]=clip.basis; }
+                }
+            }
+        // Both results read the old register file, including paired MOV/RCP.
+        if (mac && mac!=13 && r<=12 && !(ilu && r==1)) write(registers[r],k.f(3,24,4),mr);
+        const auto irg=mac ? 1 : r;
+        if (ilu && irg<=12) write(registers[irg],k.f(3,16,4),ir);
+        if (k.f(3,11,1) && (k.f(3,2,1) ? ilu!=0 : mac!=0 && mac!=13)) {
+            const auto output=k.f(3,3,8), mask=k.f(3,12,4);
+            const auto& result=k.f(3,2,1) ? ir : mr;
+            if (output==0) write(registers[12],mask,result);
+            if (output>=9 && output<=12) write(texture[output-9],mask,result);
+        }
+    }
+    if (position.written!=15) return {-1,"incomplete-homogeneous-position"};
+    VertexPositionCapture result{int(capture/4),"homogeneous-viewport-tail",position.kind==Clip ? position.base : -1};
+    for (int stage=0;stage<4;++stage) {
+        const auto& t=texture[stage];
+        if (t.kind!=Screen || t.base!=position.base || t.basis!=position.basis) continue;
+        if (result.screenOutputs && (result.screenOffsetConstant!=t.offset || result.screenScaleConstant!=t.scale)) continue;
+        result.screenOutputs |= 1u<<stage;
+        result.screenOffsetConstant=t.offset; result.screenScaleConstant=t.scale;
+    }
+    return result;
+}
+#endif
+
+static std::string BuildVertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode,
+                                         int capture = -1) {
     std::string s = Common();
     s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
+    if (capture >= 0) s += "    precise float4 clipGame = 0;\n";
     for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        if (int(n / 4) == capture) s += "    clipGame = oPos;\n";
         Tok k{&prog[n]};
         uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
         if (mac || ilu) {
@@ -713,8 +871,41 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         if (k.f(3, 0, 1)) break;  // last instruction
     }
     s += kVsEpilogue;
+    if (capture >= 0) {
+        const auto at = s.find("    o.pos = q;\n");
+        s.replace(at, std::strlen("    o.pos = q;\n"),
+                  "    precise float4 clipEye = mul(clipGame, wvp);\n    o.pos = clipEye;\n");
+    }
     return s;
 }
+
+std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode) {
+    return BuildVertexProgramHlsl(prog, regs, decode);
+}
+#ifdef NGB_VR
+std::string VertexProgramEyeHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode) {
+    const auto capture = AnalyzeVertexPosition(prog);
+    return capture.instruction < 0 ? std::string{} : BuildVertexProgramHlsl(prog, regs, decode, capture.instruction);
+}
+
+std::string PixelEyeHlsl(const PixelKey& key, uint8_t screenCoordinates) {
+    auto source = PixelHlsl(key);
+    std::string remap;
+    for (int stage=0;stage<4;++stage) if (screenCoordinates & (1u<<stage)) {
+        // This is only for a proven pure clip-to-screen mapping. The original
+        // bump/displacement operation still runs after this base coordinate.
+        remap += F("    tc%d.xy = i.pos.xy / eyeRaster.xy%s; tc%d.w = 1;\n", stage,
+            key.tex[stage].rect ? F(" * texsize[%d].xy",stage).c_str() : "", stage);
+    }
+    const auto at = source.find("    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n");
+    source.insert(source.find('\n',at)+1,remap);
+    // The native target scale is uniform; eye raster width and height aren't.
+    const std::string nativeSize = "(surf.xy * surf.w)";
+    for (size_t at=0;(at=source.find(nativeSize,at))!=std::string::npos;at+=12)
+        source.replace(at,nativeSize.size(),"eyeRaster.xy");
+    return source;
+}
+#endif
 
 FixedKey MakeFixedKey(const State& s) {
     FixedKey f;

@@ -1,6 +1,6 @@
 # Ninja Gaiden Black VR Architecture
 
-2026-12-01
+2026-12-02
 
 This document records the VR build boundary, OpenXR host and retained renderer. Round 2 owns the consumed draw inputs and frame-start targets. Round 3 redraws the newest completed game frame for both eyes with fresh tracked views on the renderer's Vulkan device.
 
@@ -218,8 +218,66 @@ Programmable shaders produce Xbox screen-space positions through a different pat
 
 Round 5 still needs guest visibility widening; replay cannot recover culled geometry. Round 6 must sample game-frame pairs at predicted display time while preserving the 60 Hz guest clock. The current interpolation scheduler returns one picture below 118 Hz, so it isn't a 72 Hz XR scheduler. Rounds 7 and 8 still need semantic HUD ownership and frame-latched cinema modes. Skipping screen-space draws alone doesn't isolate the backend's presentation histories.
 
+## Round 4: Sharp Eyes and Programmable Stereo
+
+Updated 2026-12-02.
+
+I draw primary eye colour and depth at the runtime's 1728x1728 recommendation. The guest still renders its canonical picture at 720x480. The eye's asymmetric projection comes from the same located view used for submission; changing raster density doesn't change that camera. Identity captures deliberately keep the canonical dimensions before the final swapchain transfer.
+
+The first Chapter 1 check held 71.997 stereo fps (71.89..72.10 across the log windows), with no added predicted-time gaps over 39.627 seconds. Both eyes used 6.200 ms GPU on average and 7.501 ms maximum over 2880 pairs, compared with round 3's 3.140 ms average. I kept the full recommended size because it leaves room inside the 13.889 ms display period. Startup and deliberate readbacks are outside this steady measurement.
+
+I inspected both 1728-square swapchain captures beside the waterfall. Rock edges, Ryu and the falling water have finer detail than the old 720x480 eye targets. Frame 15428 contains 459 supported world draws, 12 programmable draws still awaiting stereo treatment and 8 screen-space draws. The identity eyes match exactly; against the resized canonical picture their mean error is 0.128628/255 and maximum 1/255. The host checks and AArch64 package ELF checks passed.
+
+`NGB_VR_INVENTORY_DIR` writes each reached programmable shader and its first draw's constants and matrices, including warm-cache hits. The first run reached three programs. Their position constants match the retained camera's VP or WVP within 0.000006. The rest of this round covers those programs and the resolved target graph.
+
+### Position and Scene Inputs
+
+I capture the complete homogeneous position before the verified Xbox viewport MUL/RCC/MAD suffix. This isn't the first reciprocal in the program. The analyzer follows paired instructions, temporary aliases and the actual reciprocal lane, including an interleaved RCC in R1.y alongside a screen-coordinate RCP in R1.x. Unknown suffixes and incomplete positions get a reason in the log.
+
+The retained c96..99 matrix must match that draw's captured VP or WVP. The eye variant applies `ClipGame * inverse(ViewGame * ProjectionGame) * ViewEye * ProjectionEye`, without dividing by W. The inverse uses double precision. The eye camera and projection come from one located view for the whole eye frame, and the camera cache resets at each replay. Identity uses the same new position path with an exact identity correction and the native viewport. Host checks exercise moving poses and alternating FOVs across the near and eye planes.
+
+I leave mesh UVs, light-space shadow coordinates and lighting instructions alone. The two scene-copy programs have a separately proven clip-to-screen expression: divide by the captured position's W, add c120, then multiply by c121. Only a resolved eye-dependent input with that expression gets current-eye pixel coordinates. Its bump displacement still runs afterwards. The observed offsets are (1,-1), scales (0.5,-0.5), and fog is a constant c119 output. An unrecognized camera or scene-coordinate expression is skipped explicitly rather than sampling a canonical picture.
+
+Eye vertex and pixel variants have separate pipeline keys. Replay must select those pipelines instead of the cached canonical pipeline; runtime assertions check both keys. New eye variants compile before use. Shader recipes for the flat cache stay unchanged.
+
+| Program Hash | Capture Instruction, Zero-Based | Reached Use and Treatment |
+| --- | --- | --- |
+| `2d06bef9a89d2cc1` | 7 | Shadow projection. Correct the position; retain the light-space T0 coordinates. |
+| `73ad4eab5fc8809f` | 13 | Shadow geometry with interleaved viewport work. Correct the position; retain light-space sampling. |
+| `f5969e6e4a12521d` | 130 | Long lit/skinned program in the Chapter 1 opening. Correct the position; retain mesh UVs and lighting. |
+| `b334cdcb63842f41` | 9 | Dojo scene-copy/bump effect. Correct the position and the proven T1/T2 screen mappings when they consume scene targets. Preserve T0 and bump displacement. |
+| `93b7eb39b424aa5d` | 6 | Brief combat effect with separate RCP/RCC lanes. Correct the position and proven T1 mapping; preserve ordinary T0/T2 UVs. |
+
+All five reached families passed the production analyzer using the inventory's original tokens. The last combat run logged both scene-copy families as stereo, with no unsupported programmable draw. This inventory describes the areas reached, not every shader on the disc. Inventory files contain game-derived tokens and remain local.
+
+### Target Ownership
+
+The retained frame now records resolved draw inputs and copy edges. Primary world targets and verified main-camera draws seed the eye-dependent set. Dependence travels forward through texture consumers and copies. Light-space shadow maps and independent data producers retain their native camera; sampling them doesn't turn their producers into scene targets.
+
+Each replay creates its own targets, tagged with eye and retained-frame generation. Binding checks reject a target from another replay context. Scene-dependent baselines start cleared, without canonical colour, depth or feedback. Copies and actual draws mark current-eye writes. A consumer of unwritten scene history is skipped as `previous-camera-input`. Presentation glow and quick-menu histories start empty too. Full-screen scene composites and veils cover the complete eye raster; fixed-function haze uses the actual raster width and height. Copies scale their two axes separately.
+
+On the lighter Chapter 1 path, all 11 previously skipped programmable draws now render. The final waterfall capture has 471 stereo draws, including 12 programmable draws, with 5 eye-space composites, 17 independent light/data draws and 7 HUD draws skipped. The sharp-eyes milestone in this same waterfall view had 459 stereo draws, 12 programmable skips and 8 screen-space skips. In the final dojo combat capture, there are 269 stereo draws, including 22 programmable draws, 5 composites, 17 independent draws and 73 HUD/mission-text skips. Both scenes have 8 eye-dependent targets, no temporal-input skip and no unmatched camera group. Counts vary with animation and effects.
+
+Every skipped or native-camera classification has an `[xr-draw]` reason and target/shader identity. Ordinary logs deduplicate repeated classifications; a diagnostic capture lists every such draw and its resolved target inputs. Menu transitions also reached previous-camera inputs, which are deliberately omitted. HUD ownership and temporal history across camera changes remain separate work.
+
+### Round 4 Evidence
+
+I checked both acquired swapchain pictures for Chapter 1's cliff and waterfall, then Path of the Master Ninja, Phase 1, in the dojo. The latter shows combat, floor reflections, projected shadows and torch glow in both eyes. I reached it with scripted host-pad input and a private settings copy with missions unlocked. Neither test wrote to the flat title's state or installed game data.
+
+The final Chapter 1 waterfall check averaged 72.007 eye fps over 39.710 seconds, with no added prediction gaps and 6.804 ms GPU for both eyes (maximum 8.037 ms, 2880 pairs). The game averaged 59.000 fps, with half-second windows spanning 53..64; its 60 Hz clock is unchanged. An earlier, lighter path view averaged 59.974 game fps and used 5.771 ms GPU for both eyes. The final combat check averaged 72.004 eye fps over 40.187 seconds, with no added gaps and 5.029 ms GPU (maximum 7.406 ms, 2880 pairs). The game averaged 59.949 fps. I kept 1728x1728 because both fit the 13.889 ms display period; round 3 used 3.140 ms for both 720x480 eyes.
+
+These are steady windows without readbacks. The combat run had 4 prediction gaps before its window during startup/asset loading, none added in it, and 112 later around diagnostic captures. A prior combat measurement caught one additional gap while enemy assets were still loading. The final Chapter 1 run likewise had 3 gaps before its window, none in it, and 104 later around readbacks. Neither whole run is gap-free. These are application predicted-time gaps, not compositor reprojection measurements.
+
+Identity eyes are byte-identical. Mean absolute difference from the resized canonical picture is 0.127641/255 in Chapter 1 and 0.129819/255 in combat, with maximum 1/255 in both. The check now includes programmable geometry. Chapter 1 has 2359 accepted stereo correspondences, all positive, with 0.173 px vertical RMS. Its near/far disparities are 18.453/5.905 px. Same-FOV repeats are identical; changed-FOV repeat p95 is 0.470/0.498 px. Combat stereo has 727 accepted correspondences, all with positive disparity, and 0.222 px vertical RMS after FOV rectification. Near floor disparity is 18.951 px against 9.558 px in the upper wall region. Same-FOV repeats are byte-identical. Alternating FOV changes of about 0.020 degrees give repeat p95 residuals of 0.614 px left and 0.676 px right, without a flip. Capture-only yaw and pitch move in the expected directions; no synthetic pose is submitted.
+
+The evidence is under the task scratch directory, `D:/code/ngb-vr/.claude/scratch/vr4/`: `chapter-final/cap/xr-102848583451686-{left,right}.png` for Chapter 1 and `verify/cap/xr-102437680238341-{left,right}.png` for combat. Each run keeps camera sidecars, image measurements, inventory and timing markers. The identity prefixes are `xr-102858639015739` and `xr-102447735805524`. `tools/vr/compare_captures.py` reproduces the picture checks. Its upper-region label says Distant Cliffs; that region is a dojo wall in the combat check.
+
+To repeat the source checks, configure and run `tools/vr` as above. The two host tests cover the bridge, the production shader translator and analyzer, scene-coordinate preservation, and homogeneous near-plane behavior. `ngb_vr_program_checks <inventory/*.txt>` feeds reached shader tokens back through the same analyzer. No game tokens belong in the test source.
+
+The final source checks passed 2/2. With `NGB_VR=OFF`, all 205 compiler commands are byte-identical to `a9c5631`, and the complete flat Frame game builds. The comparison uses the same source/build paths and toolchain, swapping only the changed tracked source files in a private build copy. The flat title was not reinstalled.
+
 ## Later Rounds
 
-The main open questions are whether every reached programmable shader can be transformed from the game's camera to an eye camera, how to classify eye-dependent render targets, and how to widen game visibility without changing game logic. Later rounds also need to classify target graphs, shadows, water, haze, bloom and temporal history; extract or anchor HUD and menus; and preserve cuts, movies, fades and pauses.
+Round 5 needs wider guest visibility: the eye FOV can expose geometry that the original game camera culled. Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 needs a semantic HUD plane, including the health and mission text currently skipped. Round 8 needs frame-latched menu/movie/cinema composition and camera-cut history policy. Menus aren't a usable VR interface yet.
 
-The identity and scripted pose checks above cover the fixed-function camera path. A later timing round should interpolate game-frame pairs against predicted display time without changing the 60 Hz guest clock. Performance choices, including multiview and render scale, depend on measured stereo cost on the Frame. No refresh-rate request or mid-session swapchain recreation belongs in this probe.
+The game camera's angles and height are unchanged. World scale is still a startup override; a live setting remains later work. The reached waterfall and dojo effects are covered, but I haven't established coverage of other water and haze areas from this inventory alone.

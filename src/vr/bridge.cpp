@@ -161,6 +161,46 @@ namespace ngb::vr
         return true;
     }
 
+    bool makeClipCorrection(const NativeCamera &native, const NativeCamera &eye,
+                            std::array<float, 16> &out) noexcept
+    {
+        // Invert the exact camera kept with this draw, in double precision.
+        // Position stays homogeneous, including at and behind the eye plane.
+        double rows[4][8]{}, to[4][4]{};
+        for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) {
+            for (int k = 0; k < 4; ++k) {
+                rows[r][c] += double(native.view[r * 4 + k]) * native.projection[k * 4 + c];
+                to[r][c] += double(eye.view[r * 4 + k]) * eye.projection[k * 4 + c];
+            }
+            if (!std::isfinite(rows[r][c]) || !std::isfinite(to[r][c])) return false;
+            rows[r][c + 4] = r == c ? 1 : 0;
+        }
+        for (int c = 0; c < 4; ++c) {
+            int pivot = c;
+            for (int r = c + 1; r < 4; ++r)
+                if (std::abs(rows[r][c]) > std::abs(rows[pivot][c])) pivot = r;
+            if (std::abs(rows[pivot][c]) < 1e-12) return false;
+            for (int k = 0; k < 8; ++k) std::swap(rows[c][k], rows[pivot][k]);
+            const double divisor = rows[c][c];
+            for (double &value : rows[c]) value /= divisor;
+            for (int r = 0; r < 4; ++r) if (r != c) {
+                const double factor = rows[r][c];
+                for (int k = 0; k < 8; ++k) rows[r][k] -= factor * rows[c][k];
+            }
+        }
+        for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) {
+            double value = 0;
+            for (int k = 0; k < 4; ++k) value += rows[r][k + 4] * to[k][c];
+            out[r * 4 + c] = float(value);
+            if (!finite(out[r * 4 + c])) return false;
+        }
+        if (native.view == eye.view && native.projection == eye.projection) {
+            out.fill(0);
+            out[0] = out[5] = out[10] = out[15] = 1;
+        }
+        return true;
+    }
+
     FrameResult runFrame(XrInterface &xr, RenderFrame render, void *user, float worldUnitsPerMeter,
                          float nearPlane, float farPlane)
     {

@@ -49,6 +49,18 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 // vertex program microcode to HLSL, regs is the bit mask of v registers the draw supplies
 // decode: VertexDecode per register, 4 bits each, for elements the input assembler hands over raw
 std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0);
+#ifdef NGB_VR
+struct VertexPositionCapture {
+    int instruction = -1;
+    const char* reason = "no-viewport-tail";
+    int matrixConstant = -1;
+    uint8_t screenOutputs = 0;
+    int screenOffsetConstant = -1, screenScaleConstant = -1;
+};
+VertexPositionCapture AnalyzeVertexPosition(const std::vector<uint32_t>& program);
+std::string VertexProgramEyeHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0);
+std::string PixelEyeHlsl(const PixelKey&, uint8_t screenCoordinates);
+#endif
 // fixed function vertex state a shader is built for
 struct FixedKey {
     uint32_t light = 0;    // bit 0 lighting, 1 specular, 2 local viewer, 3 normalize, then D3DMCS 2 bits each from bit 8:
@@ -116,6 +128,9 @@ struct DrawConstants {
     float uvc[4][4];
     float uvg[4][4];
     float qsnap[4];
+#ifdef NGB_VR
+    float eye_raster[4];
+#endif
 };
 
 }  // namespace gpu

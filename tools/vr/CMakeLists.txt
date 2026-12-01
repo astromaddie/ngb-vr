@@ -16,3 +16,12 @@ else()
 endif()
 
 add_test(NAME ngb_vr_host_checks COMMAND ngb_vr_host_checks)
+
+add_executable(ngb_vr_program_checks
+    "${NGB_ROOT}/src/vr/bridge.cpp"
+    "${NGB_ROOT}/src/vr/program_checks.cpp"
+    "${NGB_ROOT}/src/d3d/gpu/shaders.cpp")
+target_compile_definitions(ngb_vr_program_checks PRIVATE NGB_VR=1)
+target_include_directories(ngb_vr_program_checks PRIVATE "${NGB_ROOT}/src" "${NGB_ROOT}/src/d3d")
+target_compile_features(ngb_vr_program_checks PRIVATE cxx_std_20)
+add_test(NAME ngb_vr_program_checks COMMAND ngb_vr_program_checks)
