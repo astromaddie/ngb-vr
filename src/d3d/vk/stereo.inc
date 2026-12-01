@@ -10,6 +10,23 @@ void VulkanBackend::CaptureEyeDraw(const State& s, Target* rt, Target* ds) {
     draw.fixed_camera = !draw.programmable && !asm_.pretransformed &&
         std::abs(s.transforms[3][11]) > 0.5f && std::abs(s.transforms[3][15]) < 0.001f;
     draw.untextured = std::all_of(s.textures.begin(), s.textures.end(), [](auto t) { return t == 0; });
+    draw.stretched = pk_.stretched != 0;
+    if (asm_.pretransformed && !draw.programmable && asm_.vertex_count) {
+        const auto& e = asm_.elements[0];
+        if ((asm_.regs & 1) && e.format == 2 && e.buffer < asm_.buffer_count) {
+            const auto& b = asm_.buffers[e.buffer];
+            const uint32_t n = std::min<uint32_t>(asm_.vertex_count, 4096);
+            if (b.stride && b.src && size_t(e.offset) + size_t(n-1)*b.stride+8 <= b.bytes) {
+                draw.box = {1e30f, -1e30f, 1e30f, -1e30f};
+                for (uint32_t i=0;i<n;++i) {
+                    float xy[2]; std::memcpy(xy,b.src+size_t(i)*b.stride+e.offset,8);
+                    draw.box[0]=std::min(draw.box[0],xy[0]); draw.box[1]=std::max(draw.box[1],xy[0]);
+                    draw.box[2]=std::min(draw.box[2],xy[1]); draw.box[3]=std::max(draw.box[3],xy[1]);
+                }
+                draw.has_box = true;
+            }
+        }
+    }
     if (draw.programmable) {
         draw.program_hash = Hash(s.vs->program.data(), s.vs->program.size() * 4) | 1;
         static std::map<uint64_t, VertexPositionCapture> analyzed;
@@ -75,6 +92,20 @@ void VulkanBackend::LogEyeDraw(const RetainedDraw& draw, const char* treatment, 
 }
 
 bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
+    if (hud_pass_ >= 0) {
+        // The HUD layer draws only its own pieces, in the game's order, at the
+        // console's 16:9 layout: no flat-screen re-layout for the window's shape.
+        if (draw.layer != kLayerHud) return false;
+        ++eye_hud_;
+        if (pk_.stretched) pk_.hud_shape = 0.75f;
+        LogEyeDraw(draw, "hud-layer", draw.layer_reason);
+        return true;
+    }
+    if (draw.layer == kLayerHud) {
+        // Never in the world eyes; the identity diagnostic leaves it out too so
+        // identity plus the layer can be recomposited against the flat frame.
+        ++eye_hud_; LogEyeDraw(draw, "hud-layer", draw.layer_reason); return false;
+    }
     if (eye_frame_->diagnosticIdentity) {
         if (draw.programmable && draw.position.instruction >= 0 && draw.program_camera) {
             draw_eye_camera_ = draw.native; draw_eye_camera_valid_ = true;
@@ -119,7 +150,11 @@ bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
         draw_eye_scene_coords_ |= 1u<<stage;
     }
     if (!draw.programmable && !draw.fixed_camera) {
-        ++eye_screen_; LogEyeDraw(draw,"skipped","hud-or-unclassified-screen-draw-round-7"); return false;
+        // Screen-space pieces of the 3D (mist, spray, a target reader) were placed
+        // for the native camera alone; they stay out of the eyes and are counted.
+        ++eye_screen_;
+        if (draw.layer == kLayerScreenEffect) ++eye_world_screen_;
+        LogEyeDraw(draw,"skipped",draw.layer == kLayerScreenEffect ? draw.layer_reason : "unclassified-screen-draw"); return false;
     }
     if (!retained_replay_->has_camera || draw.native.view != retained_replay_->camera.view) {
         ++eye_other_; LogEyeDraw(draw,"skipped","different-camera-group"); return false;
@@ -162,13 +197,14 @@ bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
     return true;
 }
 
-void VulkanBackend::ClearEyeTargets() {
+void VulkanBackend::ClearEyeTargets(float value) {
     // A skipped HUD or movie must not expose the previous canonical picture.
     // Scene-dependent intermediates start empty too. Only light-space and data
     // targets may inherit their retained, camera-independent history.
     VkImageSubresourceRange colour{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageSubresourceRange depth{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
-    VkClearColorValue black{};
+    // The HUD's second pass starts from white; everything else from black.
+    VkClearColorValue black{{value, value, value, value}};
     VkClearDepthStencilValue far{1.0f, 0};
     for (auto& [key, target] : targets_) if (retained_replay_->scene_targets.count(key)) {
         for (auto* image : {&target.img, &target.ms, &target.fb}) if (image->image) {
@@ -179,13 +215,9 @@ void VulkanBackend::ClearEyeTargets() {
     }
 }
 
-void VulkanBackend::EyePresent(Target& front) {
-    EndRendering();
-    Begin();
-    auto& target = *eye_target_;
-    if (target.eye == 0 && eye_count_ % 120 == 0)
-        std::fprintf(stderr, "[xr] eye_size render=%ux%u swapchain=%ux%u identity=%d\n",
-            front.img.w, front.img.h, target.width, target.height, eye_frame_->diagnosticIdentity);
+// Blit a UNORM picture to the runtime's swapchain size and channel order, then
+// copy its bytes into the swapchain image (no second transfer curve).
+Image VulkanBackend::TransferToSwapchain(Image& src, const ngb::vr::EyeTarget& target) {
     // The game stores display-encoded bytes in UNORM targets. Convert channel
     // order and size in UNORM, then copy bytes into the runtime's SRGB image;
     // a direct UNORM-to-SRGB blit would apply a second transfer curve.
@@ -202,15 +234,15 @@ void VulkanBackend::EyePresent(Target& front) {
     output.h = target.height;
     output.layers = output.levels = 1;
     if (!eye_images_seen_.insert(target.image).second) output.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    const auto old = front.img.layout;
-    Barrier(front.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const auto old = src.layout;
+    Barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     Barrier(staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageBlit blit{};
     blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[1] = {int32_t(front.img.w), int32_t(front.img.h), 1};
+    blit.srcOffsets[1] = {int32_t(src.w), int32_t(src.h), 1};
     blit.dstOffsets[1] = {int32_t(target.width), int32_t(target.height), 1};
-    d_.vkCmdBlitImage(cmd_, front.img.image, front.img.layout, staging.image, staging.layout, 1, &blit, VK_FILTER_LINEAR);
-    Barrier(front.img, old);
+    d_.vkCmdBlitImage(cmd_, src.image, src.layout, staging.image, staging.layout, 1, &blit, VK_FILTER_LINEAR);
+    Barrier(src, old);
     Barrier(staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     Barrier(output, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageCopy copy{};
@@ -219,6 +251,18 @@ void VulkanBackend::EyePresent(Target& front) {
     d_.vkCmdCopyImage(cmd_, staging.image, staging.layout, output.image, output.layout, 1, &copy);
     Barrier(output, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     Retire(staging);
+    return output;
+}
+
+void VulkanBackend::EyePresent(Target& front) {
+    EndRendering();
+    Begin();
+    auto& target = *eye_target_;
+    if (target.eye == 0 && eye_count_ % 120 == 0)
+        std::fprintf(stderr, "[xr] eye_size render=%ux%u swapchain=%ux%u identity=%d\n",
+            front.img.w, front.img.h, target.width, target.height, eye_frame_->diagnosticIdentity);
+    Image output = TransferToSwapchain(front.img, target);
+    const bool rgba = target.format == VK_FORMAT_R8G8B8A8_SRGB || target.format == VK_FORMAT_R8G8B8A8_UNORM;
     if (eye_frame_->diagnosticCapture) {
         const int64_t capture_time = eye_frame_->timing.predictedDisplayTimeNs;
         const char* directory = std::getenv("NGB_VR_CAPTURE_DIR");
@@ -258,6 +302,8 @@ void VulkanBackend::EyePresent(Target& front) {
                 retained_replay_->present, eye_frame_->diagnosticIdentity, eye_stereo_, eye_program_, eye_screen_, eye_other_);
             std::fprintf(file, "coverage program %u effects %u shared %u temporal_skipped %u scene_targets %zu\n",
                 eye_program_drawn_, eye_effects_, eye_shared_, eye_temporal_, retained_replay_->scene_targets.size());
+            std::fprintf(file, "hud_layer %u screen_effects %u hud_frame_draws %u crosshair %u aspect %.6f\n",
+                eye_hud_, eye_world_screen_, retained_replay_->hud_draws, unsigned(retained_replay_->crosshair), retained_replay_->hud_aspect);
             std::fprintf(file, "fov %.9g %.9g %.9g %.9g\n", view.fov.angleLeft, view.fov.angleRight, view.fov.angleUp, view.fov.angleDown);
             std::fprintf(file, "pose");
             for (float v : view.pose.orientation) std::fprintf(file, " %.9g", v);
@@ -270,4 +316,171 @@ void VulkanBackend::EyePresent(Target& front) {
             std::fclose(file);
         }
     }
+}
+
+// Round 7: the HUD layer. Pass 0 replayed only the HUD's draws over black and
+// keeps that picture; pass 1 replayed them over white. Where the game blended
+// source-over, black = a*C and white = a*C + (1-a), so a = 1 - (white - black)
+// and black is already premultiplied. The game's alpha channel is never read.
+// The output is premultiplied in linear light, then encoded, because the
+// compositor decodes the sRGB swapchain before it blends the quad.
+void VulkanBackend::HudPresent(Target& front) {
+    EndRendering();
+    Begin();
+    Image& src = front.img;
+    const uint32_t w = src.w, h = src.h;
+    const uint32_t strip = ngb::vr::kHudCrosshair;
+    auto ensure = [&](Image& image, uint32_t iw, uint32_t ih) {
+        if (image.image && image.w == iw && image.h == ih) return;
+        if (image.image) Retire(image);
+        if (!CreateImage(image, kColorFormat, iw, ih, 1, 1, false, false,
+                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+            ngb_renderer_fatal("Could not allocate the HUD layer.");
+    };
+    const auto old = src.layout;
+    if (hud_pass_ == 0) {
+        ensure(hud_black_, w, h);
+        Barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        Barrier(hud_black_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.extent = {w, h, 1};
+        d_.vkCmdCopyImage(cmd_, src.image, src.layout, hud_black_.image, hud_black_.layout, 1, &copy);
+        Barrier(src, old);
+        return;
+    }
+    if (!hud_black_.image || hud_black_.w != w || hud_black_.h != h)
+        ngb_renderer_fatal("The HUD's white pass has no black pass.");
+    ensure(hud_out_, w, h + strip);
+    Barrier(hud_out_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkClearColorValue clear{};
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    d_.vkCmdClearColorImage(cmd_, hud_out_.image, hud_out_.layout, &clear, 1, &range);
+    static const uint64_t kVs = 0xF1110000F1110001ull, kPs = 0xF1110000F11A0007ull;
+    Module(kVs, [] {
+        return std::string("struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+                           "VO main(uint id : SV_VertexID) {\n"
+                           "    VO o; float2 p = float2((id << 1) & 2, id & 2);\n"
+                           "    o.uv = p; o.pos = float4(p * 2 - 1, 0, 1); return o;\n}\n");
+    }, true);
+    Module(kPs, [] {
+        return std::string("Texture2D tex0 : register(t0);\nSamplerState smp0 : register(s0);\n"
+                           "Texture2D tex1 : register(t1);\nSamplerState smp1 : register(s1);\n"
+                           "struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+                           "float3 lin(float3 c) { return lerp(pow((c + 0.055) / 1.055, 2.4), c / 12.92, step(c, 0.04045)); }\n"
+                           "float3 enc(float3 l) { return lerp(1.055 * pow(l, 1.0 / 2.4) - 0.055, l * 12.92, step(l, 0.0031308)); }\n"
+                           "float4 main(VO i) : SV_Target {\n"
+                           "    float3 b = tex0.Sample(smp0, i.uv).rgb;\n"
+                           "    float3 w = tex1.Sample(smp1, i.uv).rgb;\n"
+                           "    float a = saturate(1.0 - dot(w - b, float3(1.0, 1.0, 1.0) / 3.0));\n"
+                           "    if (a < 0.5 / 255.0) return float4(0, 0, 0, 0);\n"
+                           "    float3 c = saturate(b / a);\n"
+                           "    return float4(saturate(enc(lin(c) * a)), a);\n}\n");
+    }, false);
+    PipeKey k;
+    std::memset(&k, 0, sizeof(k));
+    k.vs = kVs; k.ps = kPs; k.topo = 2; k.wmask = 0xF; k.has_rt = 1; k.samples = 1;
+    VkPipeline pipe = Pipeline(k);
+    if (!fill_sampler_) {
+        VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        ci.magFilter = ci.minFilter = VK_FILTER_NEAREST;
+        ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        d_.vkCreateSampler(dev_, &ci, nullptr, &fill_sampler_);
+    }
+    static unsigned missing = 0;
+    if (pipe && fill_sampler_) {
+        Barrier(hud_black_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Barrier(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Barrier(hud_out_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        ca.imageView = hud_out_.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {w, h}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        d_.vkCmdBeginRendering(cmd_, &ri);
+        VkViewport viewport{0, 0, float(w), float(h), 0, 1};
+        VkRect2D scissor{{0, 0}, {w, h}};
+        d_.vkCmdSetViewport(cmd_, 0, 1, &viewport);
+        d_.vkCmdSetScissor(cmd_, 0, 1, &scissor);
+        d_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDescriptorImageInfo black{VK_NULL_HANDLE, hud_black_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo white{VK_NULL_HANDLE, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo sampler{fill_sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+        VkWriteDescriptorSet writes[4] = {};
+        for (auto& write : writes) { write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; write.descriptorCount = 1; }
+        writes[0].dstBinding = 2; writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; writes[0].pImageInfo = &black;
+        writes[1].dstBinding = 3; writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; writes[1].pImageInfo = &white;
+        writes[2].dstBinding = 6; writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; writes[2].pImageInfo = &sampler;
+        writes[3].dstBinding = 7; writes[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; writes[3].pImageInfo = &sampler;
+        PushSet(4, writes);
+        d_.vkCmdDraw(cmd_, 3, 1, 0, 0);
+        d_.vkCmdEndRendering(cmd_);
+        Barrier(src, old);
+    } else if (missing++ % 120 == 0) std::fprintf(stderr, "[xr-hud] combine pipeline not ready; layer left clear\n");
+    if (!hud_crosshair_px_.empty() && hud_crosshair_px_.size() == size_t(kCrosshairSize) * kCrosshairSize &&
+        kCrosshairSize <= int(strip)) {
+        // The picture is 0xAARRGGBB with straight alpha: B, G, R, A in memory.
+        static std::vector<uint8_t> bytes;
+        if (hud_crosshair_dirty_ || bytes.empty()) {
+            bytes.resize(hud_crosshair_px_.size() * 4);
+            auto lin = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
+            auto enc = [](float l) { return l <= 0.0031308f ? l * 12.92f : 1.055f * std::pow(l, 1 / 2.4f) - 0.055f; };
+            for (size_t i = 0; i < hud_crosshair_px_.size(); ++i) {
+                const uint32_t p = hud_crosshair_px_[i];
+                const float a = float(p >> 24) / 255.0f;
+                for (int c = 0; c < 3; ++c)
+                    bytes[i*4+size_t(c)] = uint8_t(std::lround(std::clamp(enc(lin(float((p >> (8*c)) & 255) / 255.0f) * a), 0.0f, 1.0f) * 255));
+                bytes[i*4+3] = uint8_t(p >> 24);
+            }
+            hud_crosshair_dirty_ = false;
+        }
+        const VkDeviceSize at = Upload(bytes.data(), bytes.size(), 16);
+        Barrier(hud_out_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = at;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageOffset = {0, int32_t(h), 0};
+        copy.imageExtent = {uint32_t(kCrosshairSize), uint32_t(kCrosshairSize), 1};
+        d_.vkCmdCopyBufferToImage(cmd_, ring_, hud_out_.image, hud_out_.layout, 1, &copy);
+    }
+    ngb::vr::EyeTarget target = *eye_target_;
+    target.height = h + strip;
+    target.width = w;
+    Image output = TransferToSwapchain(hud_out_, target);
+    (void)output;
+    if (!eye_frame_->diagnosticCapture) return;
+    const char* directory = std::getenv("NGB_VR_CAPTURE_DIR");
+    if (!directory) return;
+    const long long time = (long long)eye_frame_->timing.predictedDisplayTimeNs;
+    auto dump = [&](Image& image, const char* name, bool alpha) {
+        auto bytes = ReadRetainedImage(image, VK_IMAGE_ASPECT_COLOR_BIT);
+        char path[1024];
+        std::snprintf(path, sizeof path, "%s/xr-%lld-%s.ppm", directory, time, name);
+        if (FILE* file = std::fopen(path, "wb")) {
+            std::fprintf(file, "P6\n%u %u\n255\n", image.w, image.h);
+            for (size_t i = 0; i + 3 < bytes.size(); i += 4) {
+                uint8_t rgb[] = {bytes[i + 2], bytes[i + 1], bytes[i]};
+                std::fwrite(rgb, 1, 3, file);
+            }
+            std::fclose(file);
+        }
+        if (!alpha) return;
+        std::snprintf(path, sizeof path, "%s/xr-%lld-%s-alpha.pgm", directory, time, name);
+        if (FILE* file = std::fopen(path, "wb")) {
+            std::fprintf(file, "P5\n%u %u\n255\n", image.w, image.h);
+            for (size_t i = 3; i < bytes.size(); i += 4) std::fputc(bytes[i], file);
+            std::fclose(file);
+        }
+    };
+    dump(hud_black_, "hud-black", false);
+    dump(src, "hud-white", false);
+    dump(hud_out_, "hud", true);
+    std::fprintf(stderr, "[xr-hud] captured layer retained=%u time=%lld draws=%u\n",
+                 retained_replay_->present, time, eye_hud_);
 }

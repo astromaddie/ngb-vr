@@ -26,6 +26,58 @@ namespace
         return std::fabs(actual - expected) <= tolerance;
     }
 
+    std::array<float,4> quatMul(const std::array<float,4>& a, const std::array<float,4>& b)
+    {
+        return {a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1], a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+                a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3], a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]};
+    }
+    std::array<float,3> rotated(const std::array<float,4>& q, const std::array<float,3>& v)
+    {
+        const auto r = quatMul(quatMul(q, {v[0], v[1], v[2], 0}), {-q[0], -q[1], -q[2], q[3]});
+        return {r[0], r[1], r[2]};
+    }
+
+    void checkHudPlacement()
+    {
+        auto axis = [](float x, float y, float z, float degrees) {
+            const float h = degrees * 0.00872664626f;
+            return std::array<float,4>{x*std::sin(h), y*std::sin(h), z*std::sin(h), std::cos(h)};
+        };
+        // Yaw 40, pitch 10, then a 30 degree head roll.
+        const auto head = quatMul(quatMul(axis(0,1,0,40), axis(1,0,0,10)), axis(0,0,1,30));
+        ngb::vr::LocatedViews views{};
+        views.eyes[0].pose.orientation = views.eyes[1].pose.orientation = head;
+        views.eyes[0].pose.positionMeters = {0.968f, 1.6f, -0.5f};
+        views.eyes[1].pose.positionMeters = {1.032f, 1.6f, -0.5f};
+        ngb::vr::Pose quad;
+        check(ngb::vr::hudQuadPose(views, 1.5f, quad), "the HUD quad has a pose");
+        const auto right = rotated(quad.orientation, {1, 0, 0});
+        const auto forward = rotated(quad.orientation, {0, 0, -1});
+        const auto headForward = rotated(head, {0, 0, -1});
+        check(near(right[1], 0.0f), "the HUD never rolls with the head");
+        check(near(forward[0], headForward[0]) && near(forward[1], headForward[1]) && near(forward[2], headForward[2]),
+              "the HUD follows head yaw and pitch");
+        const float dx = quad.positionMeters[0] - 1.0f, dy = quad.positionMeters[1] - 1.6f, dz = quad.positionMeters[2] + 0.5f;
+        check(near(std::sqrt(dx*dx + dy*dy + dz*dz), 1.5f), "the HUD sits at its distance from the eye midpoint");
+        check(near(dx, 1.5f*headForward[0]) && near(dz, 1.5f*headForward[2]), "the HUD is centred on the view");
+
+        ngb::vr::Pose origin;
+        origin.orientation = axis(0,1,0,-20);
+        origin.positionMeters = {0.1f, 1.5f, 0.2f};
+        ngb::vr::Pose aim;
+        check(ngb::vr::aimQuadPose(origin, 0.0f, 0.0f, 2.0f, aim), "the aim quad has a pose");
+        const auto originForward = rotated(origin.orientation, {0, 0, -1});
+        check(near(aim.positionMeters[0], 0.1f + 2*originForward[0]) && near(aim.positionMeters[2], 0.2f + 2*originForward[2]),
+              "a straight bow aims along the native camera's forward");
+        check(ngb::vr::aimQuadPose(origin, 0.05f, 0.05f, 2.0f, aim), "an offset aim has a pose");
+        const auto local = rotated({-origin.orientation[0], -origin.orientation[1], -origin.orientation[2], origin.orientation[3]},
+            {aim.positionMeters[0]-0.1f, aim.positionMeters[1]-1.5f, aim.positionMeters[2]-0.2f});
+        check(local[0] > 0 && local[1] < 0 && near(local[0], -local[2]*0.05f) && near(local[1], local[2]*0.05f),
+              "a bow's landing offset is right of and below the native centre");
+        check(near(rotated(aim.orientation, {1, 0, 0})[1], 0.0f), "the crosshair keeps world up");
+        check(!ngb::vr::aimQuadPose(origin, NAN, 0.0f, 2.0f, aim), "an invalid aim is refused");
+    }
+
     struct FakeXr final : ngb::vr::XrInterface
     {
         ngb::vr::FrameTiming nextTiming{1'000'000'000, 11'111'111, true};
@@ -274,6 +326,7 @@ int main()
     checkMatrices();
     checkNativeCamera();
     checkVisibility();
+    checkHudPlacement();
     checkWaitedFrame();
     checkInjectedFrameLoop();
     if (failures != 0)

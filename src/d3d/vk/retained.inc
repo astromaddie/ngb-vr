@@ -19,6 +19,11 @@ struct VulkanBackend::RetainedDraw {
     std::array<float,4> screen_offset{}, screen_scale{};
     uint32_t texture_modes = 0;
     bool pixel_programmable = false;
+    // Round 7: a pretransformed draw's screen box, and which layer owns it.
+    std::array<float,4> box{};   // x0, x1, y0, y1 in guest pixels
+    bool has_box = false, stretched = false;
+    uint8_t layer = 0;           // kLayerWorld, kLayerHud, kLayerScreenEffect, kLayerVeil
+    const char* layer_reason = "";
     VkPipeline pipeline = VK_NULL_HANDLE;
     PipeKey pipeline_key{};
     struct Binding {
@@ -56,6 +61,8 @@ struct VulkanBackend::RetainedDraw {
         a.index_src = indices.empty() ? nullptr : indices.data();
     }
 };
+
+enum : uint8_t { kLayerWorld = 0, kLayerHud = 1, kLayerScreenEffect = 2, kLayerVeil = 3 };
 
 struct VulkanBackend::Retained : RetainedFrame {
     RetainedHistory baseline;
@@ -300,6 +307,75 @@ std::unique_ptr<RetainedFrame> VulkanBackend::RetainBegin() {
     return frame;
 }
 
+// Round 7. The game draws its HUD in screen space on the primary target after
+// the frame's last main-camera draw. Screen-space pieces before that are the
+// 3D's (mist, spray), unless they repeat a HUD quad of the frame before, as the
+// Karma figures do. Pieces that read a target or cover most of the screen are
+// scene effects; full-screen layers stay eye veils. With no world camera the
+// whole 2D screen goes to the layer, its fades included.
+void VulkanBackend::ClassifyHud(Retained& frame) {
+    ptrdiff_t last_world = -1;
+    for (size_t i = 0; i < frame.draws.size(); ++i) {
+        const auto& draw = frame.draws[i];
+        if (!draw.extra && draw.primary && (draw.fixed_camera || draw.program_camera) && frame.has_camera &&
+            draw.native.view == frame.camera.view) last_world = ptrdiff_t(i);
+    }
+    std::vector<std::array<float,4>> boxes;
+    bool stretched = false;
+    std::map<const char*, unsigned> reasons;
+    for (size_t i = 0; i < frame.draws.size(); ++i) {
+        auto& draw = frame.draws[i];
+        if (draw.extra || !draw.primary || draw.programmable || draw.fixed_camera) continue;
+        bool reads = false;
+        for (const auto& binding : draw.textures) reads |= binding.from_target;
+        const float w = float(draw.width), h = float(draw.height);
+        auto set = [&](uint8_t layer, const char* reason) { draw.layer = layer; draw.layer_reason = reason; ++reasons[reason]; };
+        auto previous = [&] {
+            for (const auto& b : hud_prev_boxes_)
+                if (std::fabs(b[0]-draw.box[0]) <= 2 && std::fabs(b[1]-draw.box[1]) <= 2 &&
+                    std::fabs(b[2]-draw.box[2]) <= 2 && std::fabs(b[3]-draw.box[3]) <= 2) return true;
+            return false;
+        };
+        if (reads) set(draw.full_screen ? kLayerVeil : kLayerScreenEffect, draw.full_screen ? "full-eye-veil" : "reads-a-target");
+        else if (!frame.has_camera) set(kLayerHud, "2d-screen-no-world");   // its fades and veils too: one flat screen
+        else if (draw.full_screen) set(kLayerVeil, "full-eye-veil");
+        else if (draw.has_box && draw.box[1]-draw.box[0] >= w*0.85f && draw.box[3]-draw.box[2] >= h*0.75f)
+            set(kLayerScreenEffect, "covers-the-screen");
+        else if (ptrdiff_t(i) > last_world) set(kLayerHud, "after-last-world-draw");
+        else if (draw.has_box && previous()) set(kLayerHud, "repeats-a-hud-quad");
+        else set(kLayerScreenEffect, "before-last-world-draw");
+        if (draw.layer == kLayerHud) {
+            ++frame.hud_draws;
+            stretched |= draw.stretched;
+            if (draw.has_box && boxes.size() < 4096) boxes.push_back(draw.box);
+        }
+    }
+    hud_prev_boxes_ = std::move(boxes);
+    frame.hud_generation = ++hud_generation_;
+    frame.hud_aspect = stretched ? 16.0f / 9.0f : 4.0f / 3.0f;
+    // Bow Crosshair (#228): the port's dot where arrows land, 1.2% of the height
+    // right of and below the centre (the Strongbow's at the centre), 2.75% of
+    // the height across. As angles through the native projection.
+    // The picture arrives once, in a frame's QuickPeek; the flat presenter may
+    // already have taken it into its pending copy.
+    if (!qk_.crosshair_px.empty()) { hud_crosshair_px_ = qk_.crosshair_px; hud_crosshair_dirty_ = true; }
+    else if (hud_crosshair_px_.empty() && !crosshair_pending_.empty()) { hud_crosshair_px_ = crosshair_pending_; hud_crosshair_dirty_ = true; }
+    frame.crosshair = frame.has_camera && !hud_crosshair_px_.empty() ? qk_.crosshair : 0;
+    const float y_scale = std::abs(frame.camera.projection[5]);
+    if (frame.crosshair && y_scale > 0.01f) {
+        const float offset = frame.crosshair == 2 ? 0.0f : 0.024f / y_scale;
+        frame.aim_right_tan = offset;
+        frame.aim_down_tan = offset;
+        frame.crosshair_tan = 0.0275f / y_scale;
+    } else frame.crosshair = 0;
+    if (frame.present % 120 == 0) {
+        std::fprintf(stderr, "[xr-hud] frame=%u hud=%u last_world=%td crosshair=%u aspect=%.4f", frame.present,
+                     frame.hud_draws, last_world, unsigned(frame.crosshair), frame.hud_aspect);
+        for (const auto& [reason, n] : reasons) std::fprintf(stderr, " %s=%u", reason, n);
+        std::fprintf(stderr, "\n");
+    }
+}
+
 void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
     auto& frame = static_cast<Retained&>(handle);
     frame.front = front;
@@ -320,6 +396,7 @@ void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
     }
     for (const auto& draw : frame.draws)
         frame.camera_hash = Hash(&draw.native, sizeof draw.native, frame.camera_hash);
+    ClassifyHud(frame);
     // Dependence follows actual resolved inputs, including copies. Light-space
     // shadow and data producers don't become eye-dependent just because a world
     // draw samples them; only the consumer inherits a scene input's camera.
@@ -405,9 +482,12 @@ void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
     replay_ = true;
     retained_at_ = 0;
     Begin();
-    if (!eye_frame_ || eye_target_->eye == 0) eye_gpu_before_ = gpu_ns_;
+    // The pair's GPU time starts at its first replay: the HUD passes when the
+    // layer is redrawn, else the left eye.
+    if (!eye_frame_ || !xr_pair_open_) eye_gpu_before_ = gpu_ns_;
+    if (eye_frame_) xr_pair_open_ = true;
     eye_camera_cached_ = false;
-    if (eye_frame_ && eye_target_->eye == 0) {
+    if (eye_frame_ && eye_target_->eye != 1) {
         auto& pins = eye_pins_[slot_];
         auto pin = [&](const Image& image) { if (image.lifetime) pins.push_back(image.lifetime); };
         for (const auto& draw : frame.draws) for (const auto& binding : draw.textures) pin(binding.image);
@@ -421,9 +501,10 @@ void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
     }
     eye_stereo_ = eye_program_ = eye_screen_ = eye_other_ = 0;
     eye_program_drawn_ = eye_effects_ = eye_shared_ = eye_temporal_ = 0;
+    eye_hud_ = eye_world_screen_ = 0;
     eye_written_.clear();
     CloneRetainedHistory(*this, frame.baseline);
-    if (eye_frame_ && !eye_frame_->diagnosticIdentity) ClearEyeTargets();
+    if (eye_frame_ && !eye_frame_->diagnosticIdentity) ClearEyeTargets(hud_pass_ == 1 ? 1.0f : 0.0f);
     // Layout transitions on baseline images belong to this queue, but their
     // contents never do. Every replay starts from a new colour/depth working set.
     bound_rt_ = bound_ds_ = draw_rt_ = nullptr;
@@ -473,6 +554,7 @@ void VulkanBackend::RetainReplayEnd() {
         // Both eyes were submitted together. EndFrame waited the slot which is
         // about to be reused, so only that slot's immutable input leases end.
         eye_pins_[slot_].clear();
+        xr_pair_open_ = false;
         ++eye_submission_serial_;
         const uint64_t gpu = gpu_ns_ - eye_gpu_before_;
         if (gpu) {
@@ -490,8 +572,8 @@ void VulkanBackend::RetainReplayEnd() {
         std::fprintf(stderr, "[xr] eye=%u retained=%u stereo=%u skipped_program=%u skipped_2d=%u skipped_camera=%u identity=%d\n",
             eye_target_->eye, frame.present, eye_stereo_, eye_program_, eye_screen_, eye_other_,
             eye_frame_->diagnosticIdentity);
-        std::fprintf(stderr, "[xr] coverage program=%u effects=%u shared=%u temporal_skipped=%u scene_targets=%zu\n",
-            eye_program_drawn_, eye_effects_, eye_shared_, eye_temporal_, frame.scene_targets.size());
+        std::fprintf(stderr, "[xr] coverage program=%u effects=%u shared=%u temporal_skipped=%u scene_targets=%zu hud=%u screen_effects=%u hud_pass=%d\n",
+            eye_program_drawn_, eye_effects_, eye_shared_, eye_temporal_, frame.scene_targets.size(), eye_hud_, eye_world_screen_, hud_pass_);
         std::fprintf(stderr, "[xr] finish_ms submit=%.3f retire=%.3f\n",
             std::chrono::duration<double,std::milli>(submitted-ending).count(),
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-submitted).count());
@@ -635,7 +717,8 @@ void VulkanBackend::RetainedPresent(const Surface& front) {
     if (eye_frame_) {
         auto* target = EnsureTarget(front, false);
         if (!target) ngb_renderer_fatal("The retained eye has no front target.");
-        EyePresent(*target);
+        if (hud_pass_ >= 0) HudPresent(*target);
+        else EyePresent(*target);
     }
     if (!frame.check) return;
     auto* target = EnsureTarget(front, false);

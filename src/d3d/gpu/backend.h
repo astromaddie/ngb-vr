@@ -50,6 +50,12 @@ struct QuickPeek {
 struct RetainedFrame {
     virtual ~RetainedFrame() = default;
     bool check = false;
+    // The HUD layer this frame feeds (classified at seal): its draw count, its
+    // shape and the Bow Crosshair's aim, as tangents from the native projection.
+    uint32_t hud_generation = 0, hud_draws = 0;
+    float hud_aspect = 16.0f / 9.0f;
+    uint8_t crosshair = 0;
+    float aim_right_tan = 0, aim_down_tan = 0, crosshair_tan = 0;
 };
 struct VrBounds { std::array<float,4> sphere{}, parent{}; };
 #endif
@@ -64,6 +70,7 @@ public:
     virtual void RetainReplayEnd() {}
     virtual void RetainDiscard(std::unique_ptr<RetainedFrame>) {}
     virtual void RetainEye(const ngb::vr::FrameContext*, const ngb::vr::EyeTarget*) {}
+    virtual void RetainHudPass(int) {}   // 0 over black, 1 over white, -1 the eyes
     virtual bool RetainQueryActive() const { return false; }
     virtual uint32_t RetainQueryId() const { return 0; }
     virtual void RetainExtra(const State&, uint32_t, uint32_t, const uint8_t*, const VrBounds&) {}

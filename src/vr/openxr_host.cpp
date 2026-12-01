@@ -201,6 +201,27 @@ public:
     ngb::vr::FrameContext ending;
     ngb::vr::FrameTiming pending{}, m_currentTiming{};
     std::array<Eye, 2> m_eyes{};
+    Eye m_hud;
+    // The HUD layer: drawn by the renderer when its retained frame changes,
+    // shown from the last released image otherwise.
+    ngb::vr::HudQuery hud_query = nullptr;
+    ngb::vr::HudPlan hud_plan, ending_hud;
+    bool hud_valid = false, hud_now = false, ending_hud_show = false, ending_have_origin = false;
+    ngb::vr::Pose ending_origin;
+    uint32_t hud_drawn = 0;
+    uint64_t hud_draws = 0;
+    const float hud_distance = [] {   // hud_distance (metres), a startup setting for now
+        const char* v = std::getenv("NGB_VR_HUD_DISTANCE");
+        return v ? std::clamp(float(std::atof(v)), 0.5f, 10.0f) : 1.5f;
+    }();
+    const float hud_scale = [] {      // hud_scale: 1.0 is about 40 degrees wide
+        const char* v = std::getenv("NGB_VR_HUD_SCALE");
+        return v ? std::clamp(float(std::atof(v)), 0.25f, 3.0f) : 1.0f;
+    }();
+    const bool hud_visible = [] {     // hud_visible
+        const char* v = std::getenv("NGB_VR_HUD_VISIBLE");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
     void (*wake)(void*) = nullptr;
     void* wake_user = nullptr;
     ngb::vr::RenderEye render = nullptr;
@@ -430,6 +451,32 @@ public:
             return true;
         }
 
+        bool createHudSwapchain()
+        {
+            XrSwapchainCreateInfo createInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+            createInfo.format = static_cast<int64_t>(m_format);
+            createInfo.sampleCount = 1;
+            createInfo.width = m_hud.width = ngb::vr::kHudWidth;
+            createInfo.height = m_hud.height = ngb::vr::kHudHeight + ngb::vr::kHudCrosshair;
+            createInfo.faceCount = createInfo.arraySize = createInfo.mipCount = 1;
+            if (!checkXr(m_xr.createSwapchain(m_session, &createInfo, &m_hud.swapchain), "xrCreateSwapchain(HUD)"))
+                return false;
+            uint32_t imageCount = 0;
+            if (!checkXr(m_xr.enumerateSwapchainImages(m_hud.swapchain, 0, &imageCount, nullptr), "xrEnumerateSwapchainImages(HUD size)"))
+                return false;
+            m_hud.images.resize(imageCount);
+            for (XrSwapchainImageVulkanKHR &image : m_hud.images)
+                image.type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR;
+            if (!checkXr(m_xr.enumerateSwapchainImages(m_hud.swapchain, imageCount, &imageCount,
+                                                       reinterpret_cast<XrSwapchainImageBaseHeader *>(m_hud.images.data())),
+                         "xrEnumerateSwapchainImages(HUD)"))
+                return false;
+            std::fprintf(stderr, "[xr] hud swapchain=%ux%u images=%u distance_m=%.2f scale=%.2f visible=%d\n",
+                         m_hud.width, m_hud.height, imageCount, hud_distance, hud_scale, hud_visible);
+            return true;
+        }
+
         bool createSwapchains()
         {
             uint32_t blendCount = 0;
@@ -481,7 +528,7 @@ public:
             for (uint32_t eye = 0; eye < kEyeCount; ++eye)
                 if (!createEyeSwapchain(eye, viewConfigs[eye]))
                     return false;
-            return true;
+            return createHudSwapchain();
         }
 
         bool beginFrame() override
@@ -561,6 +608,10 @@ public:
             std::lock_guard lock(mutex);
             if (end_ready || allow_wait || inflight) return false;
             if (projection) ending = *projection;
+            ending_hud = hud_plan;
+            ending_hud_show = projection && hud_now;
+            ending_origin = head_origin;
+            ending_have_origin = have_head_origin;
             ending_time = m_currentTiming.predictedDisplayTimeNs;
             end_projection = projection != nullptr;
             end_ready = true;
@@ -597,13 +648,43 @@ public:
                 layer.viewCount = kEyeCount;
                 layer.views = views.data();
             }
-            const XrCompositionLayerBaseHeader *layers[] = {
+            const XrCompositionLayerBaseHeader *layers[3] = {
                 reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer),
             };
+            uint32_t layerCount = projection ? 1u : 0u;
+            // The HUD and the Bow Crosshair are quads after the projection. Both
+            // use premultiplied alpha from the renderer's black/white solve.
+            std::array<XrCompositionLayerQuad, 2> quads{};
+            auto quad = [&](XrCompositionLayerQuad& q, const ngb::vr::Pose& pose, XrRect2Di rect, float width, float height) {
+                q.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+                q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                q.space = m_localSpace;
+                q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                q.subImage.swapchain = m_hud.swapchain;
+                q.subImage.imageRect = rect;
+                q.pose.orientation = {pose.orientation[0], pose.orientation[1], pose.orientation[2], pose.orientation[3]};
+                q.pose.position = {pose.positionMeters[0], pose.positionMeters[1], pose.positionMeters[2]};
+                q.size = {width, height};
+                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&q);
+            };
+            if (projection && ending_hud_show) {
+                ngb::vr::Pose pose;
+                // About 40 degrees wide at hud_scale 1, at the game's own shape.
+                const float width = 2.0f * hud_distance * std::tan(20.0f * 0.01745329252f) * hud_scale;
+                if (ngb::vr::hudQuadPose(projection->views, hud_distance, pose))
+                    quad(quads[0], pose, {{0, 0}, {int32_t(ngb::vr::kHudWidth), int32_t(ngb::vr::kHudHeight)}},
+                         width, width / std::max(ending_hud.aspect, 0.5f));
+                if (ending_hud.crosshair && ending_have_origin &&
+                    ngb::vr::aimQuadPose(ending_origin, ending_hud.aimRightTan, ending_hud.aimDownTan, hud_distance, pose)) {
+                    const float size = 2.0f * hud_distance * ending_hud.crosshairTan;
+                    quad(quads[1], pose, {{0, int32_t(ngb::vr::kHudHeight)}, {int32_t(ngb::vr::kHudCrosshair), int32_t(ngb::vr::kHudCrosshair)}},
+                         size, size);
+                }
+            }
             XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
             endInfo.displayTime = displayTime;
             endInfo.environmentBlendMode = m_blendMode;
-            endInfo.layerCount = projection ? 1u : 0u;
+            endInfo.layerCount = layerCount;
             endInfo.layers = projection ? layers : nullptr;
             nv2a_vk_queue_lock();
             XrResult result = m_xr.endFrame(m_session, &endInfo);
@@ -819,8 +900,17 @@ public:
             ngb::vr::makeEyeMatrices(rendered.views.eyes[i], 1, 0.1f, 1000, rendered.eyes[i]);
         acquire_ms = wait_ms = render_ms = release_ms = 0;
         bool ok = render != nullptr;
-        for (uint32_t i = 0; i < 2 && ok; ++i) {
-            auto& eye = m_eyes[i];
+        // NGB_VR_HUD_OFF_FILE (test only): while it exists the layer is hidden,
+        // for a HUD-off comparison of the same world eyes.
+        static const char* hud_off = std::getenv("NGB_VR_HUD_OFF_FILE");
+        const bool hidden = hud_off && access(hud_off, F_OK) == 0;
+        hud_plan = render && hud_query && hud_visible && !hidden ? hud_query(render_user) : ngb::vr::HudPlan{};
+        // The HUD is drawn once per retained game frame; the compositor keeps
+        // showing the last released image in between.
+        const bool hud_draw = m_hud.swapchain && hud_plan.show &&
+            (!hud_valid || hud_plan.generation != hud_drawn || rendered.diagnosticCapture);
+        for (uint32_t i = 0; i < (hud_draw ? 3u : 2u) && ok; ++i) {
+            auto& eye = i < 2 ? m_eyes[i] : m_hud;
             XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
             auto start = Clock::now();
             nv2a_vk_queue_lock();
@@ -851,6 +941,21 @@ public:
             // Synthetic captures use the real acquired images, but never leave
             // them for the compositor. Restore live views before image release.
             const auto& drawing = pass == 0 ? rendered : frame;
+            if (pass == 0 && m_hud.waited) {
+                // Recorded before the eyes, in the same submission as them.
+                ngb::vr::EyeTarget target{m_hud.images[m_hud.acquiredIndex].image, m_format,
+                                          ngb::vr::kHudWidth, ngb::vr::kHudHeight, ngb::vr::kHudEye};
+                auto start = Clock::now();
+                if (!render(render_user, drawing, target)) {
+                    std::fprintf(stderr, "[xr] HUD rendering failed; preserving acquired images until process exit\n");
+                    std::fflush(nullptr);
+                    std::_Exit(1);
+                }
+                render_ms += std::chrono::duration<double,std::milli>(Clock::now() - start).count();
+                hud_valid = true;
+                hud_drawn = hud_plan.generation;
+                ++hud_draws;
+            }
             for (uint32_t i = 0; i < 2 && ok; ++i) {
                 auto& eye = m_eyes[i];
                 ngb::vr::EyeTarget target{eye.images[eye.acquiredIndex].image, m_format, eye.width, eye.height, i};
@@ -867,7 +972,8 @@ public:
         // Both eye images have been submitted on the bound queue. OpenXR's
         // Vulkan binding accepts pending GPU execution at release; our resources
         // stay leased until their submission slot's fence completes.
-        for (auto& eye : m_eyes) if (eye.waited) {
+        for (auto* eye_ptr : {&m_eyes[0], &m_eyes[1], &m_hud}) if (eye_ptr->waited) {
+            auto& eye = *eye_ptr;
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             auto start = Clock::now();
             nv2a_vk_queue_lock();
@@ -877,6 +983,7 @@ public:
             ok = checkXr(released, "xrReleaseSwapchainImage") && ok;
             if (XR_SUCCEEDED(released)) eye.acquired = eye.waited = false;
         }
+        hud_now = hud_plan.show && hud_valid;
         if (!ok) stop_requested = true;
         return ok;
     }
@@ -931,7 +1038,8 @@ public:
                      yaw, pitch, identity,fov_delta);
         return true;
     }
-    void service(ngb::vr::RenderEye callback, void* user) {
+    void service(ngb::vr::RenderEye callback, void* user, ngb::vr::HudQuery query) {
+        hud_query = query;
         if (!m_session || stopped) return;
         pollEvents();
         if (const char* seconds = std::getenv("NGB_VR_SECONDS"))
@@ -994,6 +1102,8 @@ public:
                 interval_frames = 0;
                 std::fprintf(stderr, "[xr] phases_ms begin=%.3f acquire=%.3f wait=%.3f replay=%.3f release=%.3f\n",
                     begin_ms, acquire_ms, wait_ms, render_ms, release_ms);
+                std::fprintf(stderr, "[xr] hud shown=%d redraws=%llu generation=%u crosshair=%u aspect=%.4f\n",
+                    int(hud_now), (unsigned long long)hud_draws, hud_plan.generation, unsigned(hud_plan.crosshair), hud_plan.aspect);
             }
             if (result.status == ngb::vr::FrameStatus::BeginFailed || result.status == ngb::vr::FrameStatus::EndFailed) {
                 failed = true;
@@ -1033,6 +1143,7 @@ public:
             if (result != VK_SUCCESS) teardownFailed();
         }
         for (auto& eye : m_eyes) if (eye.swapchain) m_xr.destroySwapchain(eye.swapchain);
+        if (m_hud.swapchain) m_xr.destroySwapchain(m_hud.swapchain);
         ngb::vr::suspendInput();
         if (m_localSpace) m_xr.destroySpace(m_localSpace);
         if (m_session && !checkXr(m_xr.destroySession(m_session), "xrDestroySession")) teardownFailed();
@@ -1090,14 +1201,14 @@ void setWake(void (*wake)(void*), void* user) {
     runtime.wake_user = user;
 }
 bool framePending() { return ngb_vr_enabled() && runtime.ready.load(std::memory_order_acquire); }
-void service(RenderEye render, void* user) { if (ngb_vr_enabled()) runtime.service(render, user); }
+void service(RenderEye render, void* user, HudQuery hud) { if (ngb_vr_enabled()) runtime.service(render, user, hud); }
 void setHeadOrigin(const Pose& pose) { runtime.head_origin = pose; runtime.have_head_origin = true; }
 void stopOnRenderer() {
     if (!ngb_vr_enabled() || stopped) return;
     stop_requested = true;
     auto deadline = Clock::now() + std::chrono::seconds(5);
     while (!stopped && Clock::now() < deadline) {
-        runtime.service(nullptr, nullptr);
+        runtime.service(nullptr, nullptr, nullptr);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     if (!stopped) {

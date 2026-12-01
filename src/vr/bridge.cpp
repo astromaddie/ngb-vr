@@ -6,6 +6,43 @@
 
 namespace ngb::vr
 {
+    namespace {
+        std::array<float,3> rotate(const std::array<float,4>& q, const std::array<float,3>& v) noexcept {
+            // v + 2w(q x v) + 2 q x (q x v)
+            const float x=q[0], y=q[1], z=q[2], w=q[3];
+            const std::array<float,3> t{2*(y*v[2]-z*v[1]), 2*(z*v[0]-x*v[2]), 2*(x*v[1]-y*v[0])};
+            return {v[0]+w*t[0]+y*t[2]-z*t[1], v[1]+w*t[1]+z*t[0]-x*t[2], v[2]+w*t[2]+x*t[1]-y*t[0]};
+        }
+    }
+
+    bool uprightQuad(const std::array<float,3>& from, const std::array<float,3>& direction, float distanceMeters,
+                     Pose& out) noexcept {
+        const float length = std::sqrt(direction[0]*direction[0]+direction[1]*direction[1]+direction[2]*direction[2]);
+        if (!std::isfinite(length) || length < 1e-6f || !std::isfinite(distanceMeters) || distanceMeters <= 0) return false;
+        const std::array<float,3> f{direction[0]/length, direction[1]/length, direction[2]/length};
+        const float yaw = std::atan2(-f[0], -f[2]);
+        const float pitch = std::asin(std::clamp(f[1], -1.0f, 1.0f));
+        const float cy = std::cos(yaw*0.5f), sy = std::sin(yaw*0.5f), cp = std::cos(pitch*0.5f), sp = std::sin(pitch*0.5f);
+        // yaw about +Y, then pitch about the turned +X
+        out.orientation = {cy*sp, sy*cp, -sy*sp, cy*cp};
+        for (int i=0;i<3;++i) out.positionMeters[size_t(i)] = from[size_t(i)] + f[size_t(i)]*distanceMeters;
+        for (float v : out.positionMeters) if (!std::isfinite(v)) return false;
+        return true;
+    }
+
+    bool hudQuadPose(const LocatedViews& views, float distanceMeters, Pose& out) noexcept {
+        if (views.count != 2) return false;
+        std::array<float,3> middle{};
+        for (int i=0;i<3;++i)
+            middle[size_t(i)] = (views.eyes[0].pose.positionMeters[size_t(i)]+views.eyes[1].pose.positionMeters[size_t(i)])*0.5f;
+        return uprightQuad(middle, rotate(views.eyes[0].pose.orientation, {0,0,-1}), distanceMeters, out);
+    }
+
+    bool aimQuadPose(const Pose& origin, float rightTan, float downTan, float distanceMeters, Pose& out) noexcept {
+        if (!std::isfinite(rightTan) || !std::isfinite(downTan)) return false;
+        return uprightQuad(origin.positionMeters, rotate(origin.orientation, {rightTan, -downTan, -1.0f}), distanceMeters, out);
+    }
+
     bool visibleSphere(const NativeCamera& camera, const std::array<float,4>& sphere) noexcept {
         // D3D row-vector clip planes. A negative radius is the game's uncullable marker.
         if (sphere[3]<0) return true;

@@ -416,6 +416,72 @@ also bypass the flat path's guest-header redirects, so CPU mesh interpolation
 needs to operate on compatible owned buffers. No display-cadence improvement
 is claimed here.
 
+## Round 7: HUD Layer
+
+Updated 2026-12-02.
+
+The game's 2D used to be dropped from the eyes. It now has its own transparent layer, a quad that sits 1.5 m out, about 40 degrees wide at the game's 16:9 shape, and follows head yaw and pitch but never roll. Nothing of it is drawn in the world eyes, so there's no depth fight inside the eye pictures and the world is the same with the layer on or off.
+
+### What Goes on the Layer
+
+I classify every draw once, when the retained frame is sealed, because only then is the whole frame known. A screen-space draw is one on the main target that is neither programmable nor drawn with the main fixed-function camera.
+
+| Screen-space draw | Layer | Reason in the log |
+| --- | --- | --- |
+| After the frame's last main-camera draw | HUD | `after-last-world-draw` |
+| Before it, on the same box as a HUD quad of the frame before (the Karma figures, #219) | HUD | `repeats-a-hud-quad` |
+| Before it otherwise (mist, spray) | Skipped in the eyes | `before-last-world-draw` |
+| Reads a render target, or covers 85% by 75% of the screen | Skipped in the eyes | `reads-a-target`, `covers-the-screen` |
+| Full-screen veil over a world frame | Eyes, both full views | `full-eye-veil` |
+| Any of them in a frame with no world camera | HUD, fades included | `2d-screen-no-world` |
+
+That's the flat renderer's own rule (`last3d_` in `backend.cpp`: the HUD is drawn after the 3D) applied to a complete frame instead of guessed per draw. Chapter 1 on the cliff path puts all 7 of its screen draws on the layer, the dojo fight all 71 (health, Ki, Karma, Combo, Kill and Time), and neither has anything left as `unclassified-screen-draw`. Round 4 skipped those same 7 and 73 as `hud-or-unclassified-screen-draw-round-7`. Every classification goes into `[xr-hud] frame=...` every 120 frames and `[xr-draw] ... treatment=hud-layer reason=...`.
+
+### How It's Drawn
+
+When the host sees a new retained frame, it acquires the HUD swapchain image along with the eyes and asks the renderer for eye 2 first. The renderer replays the same tape twice with only the HUD draws admitted, once with the main target and the game's own frame-start clear forced to black and once to white. Where the game blended source-over, black is `a*C` and white is `a*C + (1-a)`, so `a = 1 - (white - black)` and black is already premultiplied. The game's alpha channel is never read. A small pass turns that into colour premultiplied in linear light and re-encodes it, because the compositor decodes the sRGB swapchain before it blends. The HUD pass records in the same submission as the two eyes, so the eyes' texture leases cover it.
+
+The swapchain is 720x544: the 720x480 layer on top and the Bow Crosshair picture in the 64-pixel strip below. The HUD passes force the console's 16:9 layout (`hud_shape` 0.75), so none of the flat port's window-shape re-layout applies. In between new game frames the compositor keeps showing the last released image. The quads use premultiplied alpha and come after the projection layer.
+
+The pose comes from the same located views the eyes are drawn with: the eye midpoint, then yaw and pitch of the head's forward. `hudQuadPose` and `aimQuadPose` in `src/vr/bridge.cpp` do that maths and the host checks cover them, including a rolled head.
+
+### Bow Crosshair
+
+The game itself has no bow crosshair; the flat port draws one (#228) where arrows land, 1.2% of the height right of and below the centre, or at the centre for the Strongbow. The game's aim follows its camera, not your head, so a head-locked dot would be wrong as soon as you look around. I put it on its own small quad along the native camera's aim ray: the head origin's forward, which is where the native camera points in the eyes, turned by that landing offset through the native projection, and at the flat dot's angular size. It keeps world up. It sits at the HUD distance rather than on the world, because I don't have the aim depth without reading back eye depth, and at 1.5 m it's nearer than what it covers in the first-person bow view, so occlusion and disparity agree. The scripted runs didn't reach a bow, so this part has host checks but no device capture yet.
+
+### Settings
+
+Startup only for now, in the standard's key names: `NGB_VR_HUD_DISTANCE` (`hud_distance`, 0.5 to 10 m, default 1.5), `NGB_VR_HUD_SCALE` (`hud_scale`, 1.0 is about 40 degrees wide) and `NGB_VR_HUD_VISIBLE` (`hud_visible`). `NGB_VR_WORLD_SCALE` is unchanged. `NGB_VR_HUD_OFF_FILE` hides the layer while the file exists, for the on/off comparison.
+
+### Evidence
+
+Both scenes were frozen on one retained frame and captured at a fixed pose and FOV, with the layer on, off, on again, at identity and at yaw 30, then a live capture. Each capture writes the layer (`xr-<t>-hud.ppm` and `-hud-alpha.pgm`), its black and white passes, both eyes and the flat frame. `tools/vr/check_hud_layer.py <run>` repeats the measurements.
+
+| Check | Chapter 1 | Dojo Phase 1 |
+| --- | --- | --- |
+| HUD draws on the layer, screen draws left unclassified | 7, 0 | 71, 0 |
+| World eyes, layer on against off | 0 changed pixels in either eye | 0 changed pixels in either eye |
+| Layer pixels transparent, partial, opaque | 98.90%, 0.20%, 0.90% | 94.48%, 3.99%, 1.53% |
+| Identity world plus layer against the flat frame, HUD pixels | MAE 0.175/255 | MAE 1.677/255 |
+| Same, every pixel | MAE 1.968/255 | MAE 1.892/255 |
+
+The whole-picture difference is the 1728 to 720 resize of the identity eye; the difference image is dark over the HUD. The dojo HUD has more antialiased text and gradient bars, and I composite in display space for that number (linear light gives 4.6/255 there, since the game blended in display space). The flat frame and the recomposite sit side by side in `review/flat-vs-recomposite.png`; the bar, Karma, Combo, Kill and Time are all there with no black box. `review/hud-over-checker.png` shows the layer's alpha.
+
+| Cost, 24-second windows, live poses | HUD on | HUD off | HUD on |
+| --- | --- | --- | --- |
+| Chapter 1 eye fps, missed | 72.005, 0 | 72.007, 0 | 72.007, 0 |
+| Chapter 1 GPU, both eyes (and the HUD passes) | 6.499 ms | 6.308 ms | 6.478 ms |
+| Dojo eye fps, missed | 72.005, 0 | 71.999, 0 | 72.009, 0 |
+| Dojo GPU, both eyes (and the HUD passes) | 5.037 ms | 4.834 ms | 5.038 ms |
+
+The layer costs about 0.2 ms GPU when it's redrawn, which is once per 60 Hz game frame. Round 5 measured 6.3 ms in the same Chapter 1 view. The game ran at 60 fps outside the capture readbacks.
+
+The runs are in `D:/code/ngb-vr/.claude/scratch/vr7/`: `r7-chapter/` and `r7-dojo/`, each with `cap/`, `review/`, `sequence.txt`, `bench.txt` and the run log. `r7-chapter-card/` is an earlier run that stopped on the Chapter 1 card, a whole 2D screen on the layer with no world.
+
+### Still Open
+
+The bow crosshair needs a capture in first person with a bow. Fades over gameplay darken the world eyes but not the layer, because a veil drawn into the black/white passes would add coverage instead of dimming what's there; round 8's transitions need one shared fade for eyes, HUD and panels. Pieces before the last world draw that aren't a repeat (mist, spray) stay out of both, and they were placed for the native camera alone. World geometry nearer than 1.5 m can still overlap the HUD's edges. Menus, the pause screen and cutscenes are round 8; a 2D screen with no world already lands on this layer, and the Quick Menu's blurred background reads a target, so it's skipped. Round 6 hasn't started: each eye frame still redraws the newest 60 Hz game frame.
+
 ## Round 9: OpenXR Controller Input
 
 Updated 2026-12-02.
@@ -490,6 +556,6 @@ A pass requires all 37 samples, exact button/axis values, neutral focus loss, re
 
 ## Later Rounds
 
-Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 needs a semantic HUD plane, including the health and mission text currently skipped. Round 8 needs frame-latched menu/movie/cinema composition and camera-cut history policy. Menus aren't a usable VR interface yet.
+Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 needs frame-latched menu/movie/cinema composition, camera-cut history policy and one fade shared by the eyes and the layer. Menus aren't a usable VR interface yet.
 
 The game camera's angles and height are unchanged. World scale is still a startup override; a live setting remains later work. The reached waterfall and dojo effects are covered, but I haven't established coverage of other water and haze areas from this inventory alone.
