@@ -190,6 +190,14 @@ Set `NGB_VR_INVENTORY_DIR` to an existing private diagnostic directory to dump r
 
 The final host checks passed 2/2. The complete flat Frame game builds with `NGB_VR=OFF`, and its 205 compiler commands match `a9c5631` byte for byte. This check uses a private build copy; the installed flat title stays untouched.
 
+### Round 7: HUD Layer, 2026-12-02
+
+The VR title now shows the game's HUD. Its 2D draws go to their own transparent quad layer, 1.5 m out and about 40 degrees wide, following head yaw and pitch but never roll. They're drawn once per game frame over black and over white, so alpha comes from the pair and the game's own alpha is never trusted. The world eyes never get HUD pixels, and a frame with no world puts its whole 2D screen on the layer. The Bow Crosshair has its own small quad along the game's aim ray. `NGB_VR_HUD_DISTANCE`, `NGB_VR_HUD_SCALE` and `NGB_VR_HUD_VISIBLE` are startup settings for now.
+
+Chapter 1 puts 7 draws on the layer and the dojo fight 71, with none left unclassified. Both held 72 eye fps with no missed frames. GPU for both eyes went from 6.31 to 6.50 ms in Chapter 1 and from 4.83 to 5.04 ms in the dojo with the layer on. The world eyes are byte-identical with the layer on and off, and the identity eye plus the layer matches the flat frame over the HUD within 0.2/255 in Chapter 1 and 1.7/255 in the dojo. Scripted runs now drive the game through `NGB_VR_INPUT_SCRIPT`, since the VR title doesn't read `RECOMP_PAD_HOST`. Details and reproduction are in [round 7](VR_ARCHITECTURE.md#round-7-hud-layer).
+
+The host checks passed 3/3. With `NGB_VR=OFF` all 205 flat compile commands match `197952e`, and the preprocessed `backend.cpp`, `threaded.cpp`, `hle.cpp`, `shaders.cpp` and `texture.cpp` are byte-identical.
+
 ### Round 9: Frame Controllers, 2026-12-02
 
 The VR game reads OpenXR actions directly into Xbox port 0. It doesn't open an SDL controller or require Steam Input. I use `XR_VALVE_frame_controller_interaction` and `/interaction_profiles/valve/frame_controller_valve`, the same profile as the probe. Steam owns its system button.
@@ -221,4 +229,4 @@ I checked a fresh private flat Steam title with the packaged launcher and no `--
 
 The VR diagnostic accepted all 22 suggested paths. Its runtime inventory reported 20 bound input actions; Steam's saved binding JSON also contained both haptic outputs. All 37 scripted action samples reached the production game pad, including focus loss, neutral rearming and Menu priority. The session ended cleanly after 2100 XR frames with zero predicted-time gaps. These are controller-routing measurements, not gameplay or compositor timing claims. The host checks cover rumble calls without buzzing the controllers during a scripted run. See [round 9's architecture and reproduction notes](VR_ARCHITECTURE.md#round-9-openxr-controller-input).
 
-The round 9 package is a separate artifact for integration. The installed `NGBFrameVR` wasn't replaced. Temporary Steam titles `NGBFrameVR9` and `NGBFrameFlat9` were removed after their checks. HUD and menu composition still depend on rounds 7 and 8.
+The round 9 package is a separate artifact for integration. The installed `NGBFrameVR` wasn't replaced. Temporary Steam titles `NGBFrameVR9` and `NGBFrameFlat9` were removed after their checks. Menu composition still depends on round 8.
