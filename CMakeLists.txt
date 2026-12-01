@@ -265,6 +265,21 @@ set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/fps_text.c ${CMAKE_CURRENT_S
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              ${CMAKE_CURRENT_SOURCE_DIR}/packaging/android/AndroidManifest.xml)
 
+if(NGB_VR)
+    # Passive observers use build-local copies. The flat source list and flags stay the same.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    foreach(part recomp_0014.c recomp_0016.c recomp_0020.c recomp_0028.c recomp_0036.c)
+        set(original "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen/${part}")
+        set(observed "${CMAKE_BINARY_DIR}/vr-observers/${part}")
+        add_custom_command(OUTPUT "${observed}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/vr_observers.py"
+                    "${original}" "${observed}"
+            DEPENDS "${original}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/vr_observers.py" VERBATIM)
+        list(REMOVE_ITEM RECOMP_GEN_SOURCES "${original}")
+        list(APPEND RECOMP_GEN_SOURCES "${observed}")
+    endforeach()
+endif()
+
 add_library(ngb_gen OBJECT ${RECOMP_GEN_SOURCES}
     # Hand-written replacements in the generated code's style.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/movie_skip.c

@@ -211,6 +211,31 @@ namespace
         check(result.status == FrameStatus::EndFailed && !result.submittedProjection, "failed submission is never counted as a projection");
     }
 
+    void checkVisibility()
+    {
+        using namespace ngb::vr;
+        NativeCamera camera;
+        camera.view[0]=camera.view[5]=camera.view[10]=camera.view[15]=1;
+        camera.projection[0]=camera.projection[5]=1;
+        camera.projection[10]=10.f/9; camera.projection[11]=1; camera.projection[14]=-10.f/9;
+        check(visibleSphere(camera,{0,0,5,0.1f}),"sphere inside native frustum");
+        check(!visibleSphere(camera,{0,0,-5,0.1f}),"sphere behind eye is rejected");
+        check(!visibleSphere(camera,{6,0,5,0.1f}),"sphere outside side plane is rejected");
+        check(visibleSphere(camera,{5,0,5,0.1f}),"sphere crossing side plane is kept");
+        check(!visibleSphere(camera,{0,0,12,0.1f}),"sphere beyond far plane is rejected");
+        check(visibleSphere(camera,{0,0,-5,-1}),"negative-radius native marker stays uncullable");
+        View eye; eye.fov={-.7f,.7f,.7f,-.7f};
+        NativeCamera a,b;
+        for (int i=0;i<120;++i) {
+            eye.fov.angleRight=.7f+(i&1 ? .000174532925f : -.000174532925f);
+            check(makeNativeEye(camera,{},eye,1,a),"alternating FOV produces a visibility camera");
+            const bool actual=visibleSphere(a,{0,0,5,.1f});
+            check(actual,"alternating FOV keeps interior sphere visible");
+            check(makeNativeEye(camera,{},eye,1,b) && a.view==b.view && a.projection==b.projection,
+                  "visibility and draw use the same FOV snapshot");
+        }
+    }
+
     void checkInjectedFrameLoop()
     {
         FakeXr xr;
@@ -248,6 +273,7 @@ int main()
     checkTiming();
     checkMatrices();
     checkNativeCamera();
+    checkVisibility();
     checkWaitedFrame();
     checkInjectedFrameLoop();
     if (failures != 0)

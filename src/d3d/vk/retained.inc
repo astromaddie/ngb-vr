@@ -6,6 +6,9 @@ struct VulkanBackend::RetainedDraw {
     std::vector<uint8_t> indices;
     std::array<uint32_t, 16> guest_ranges{};
     bool assembled = false;
+    bool extra = false;
+    const char* omission = nullptr;
+    VrBounds bounds;
     ngb::vr::NativeCamera native;
     bool primary = false, programmable = false, fixed_camera = false;
     bool program_camera = false, full_screen = false, untextured = false;
@@ -73,6 +76,42 @@ struct VulkanBackend::Retained : RetainedFrame {
     int glow = 0;
     GlowFootprintValues footprint;
 };
+
+void VulkanBackend::RetainExtra(const State& s, uint32_t prim, uint32_t count,
+                                const uint8_t* indices, const VrBounds& bounds) {
+    if (retained_replay_) { Draw(s,prim,0,count,indices); return; }
+    if (!retaining_) return;
+    retaining_->draws.emplace_back();
+    auto& draw=retaining_->draws.back();
+    draw.extra=true; draw.bounds=bounds;
+    // Preparation never draws, updates a visibility query, classifies a target,
+    // or changes its history. Target textures need an explicit pass decoder.
+    auto rt=targets_.find(uint64_t(s.rt.data)<<1);
+    auto ds=targets_.find(uint64_t(s.zs.data)<<1|1);
+    if (rt==targets_.end() || rt->second.gw<640 || rt->second.gh<448) { draw.omission="non-primary-target"; return; }
+    for (auto header:s.textures) if (header) {
+        TextureDesc desc{};
+        if (!Describe(header,desc) || targets_.count(uint64_t(desc.data&0x7fffffffu)<<1) ||
+            targets_.count(uint64_t(desc.data&0x7fffffffu)<<1|1)) { draw.omission="target-texture-or-invalid-header"; return; }
+    }
+    Assembled a;
+    if (!Assemble(s,prim,0,count,indices,a)) { draw.omission="input-assembly"; return; }
+    draw.Capture(a); draw.Restore(asm_);
+    draw.compact=ngb_pc_setting(41); draw.shaped=ngb_pc_setting(42);
+    draw.quick_frozen=ngb_quick_frozen(); draw.glow=gpu::GlowMode();
+    draw.footprint=gpu::GlowFootprint(); draw.aspect=draw.footprint.aspect;
+    retained_draw_=&draw;
+    CaptureEyeDraw(s,&rt->second,ds==targets_.end()?nullptr:&ds->second);
+    TexInfo info[4]{};
+    for (int i=0;i<4;++i) {
+        bool from_target=false;
+        BindRetainedTexture(s,i,info[i],from_target);
+        if (from_target) ngb_renderer_fatal("A VR-only map draw unexpectedly sampled a target.");
+    }
+    const auto key=MakePixelKey(s,info);
+    draw.texture_modes=key.tex_modes; draw.pixel_programmable=key.programmable;
+    retained_draw_=nullptr;
+}
 
 int VulkanBackend::GlowMode() const {
     if (retained_draw_) return retained_draw_->glow;
@@ -267,10 +306,16 @@ void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
     // Shadow and reflection cameras keep their own passes. The main camera is
     // the fixed-function view responsible for most geometry on the front target.
     std::map<std::array<float, 16>, uint64_t> cameras;
-    for (const auto& draw : frame.draws) if (draw.primary && draw.fixed_camera)
+    if (frame.present%120==0) {
+        std::map<const char*,unsigned> omitted;
+        for (const auto& draw:frame.draws) if (draw.extra && draw.omission) ++omitted[draw.omission];
+        for (const auto& [reason,n]:omitted)
+            std::fprintf(stderr,"[vr-vis-backend-omitted] frame=%u reason=%s count=%u\n",frame.present,reason,n);
+    }
+    for (const auto& draw : frame.draws) if (!draw.extra && draw.primary && draw.fixed_camera)
         cameras[draw.native.view] += std::max(draw.assembly.vertex_count, draw.assembly.index_count);
     uint64_t most = 0;
-    for (const auto& draw : frame.draws) if (draw.primary && draw.fixed_camera && cameras[draw.native.view] > most) {
+    for (const auto& draw : frame.draws) if (!draw.extra && draw.primary && draw.fixed_camera && cameras[draw.native.view] > most) {
         most = cameras[draw.native.view]; frame.camera = draw.native; frame.has_camera = true;
     }
     for (const auto& draw : frame.draws)

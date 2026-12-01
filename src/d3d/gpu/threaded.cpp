@@ -79,7 +79,11 @@ static uint64_t PaceNowUs() {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-enum class Op : uint8_t { State, Headers, Peek, Draw, Clear, Copy, Present, Flush, Gamma, VisBegin, VisEnd };
+enum class Op : uint8_t { State, Headers, Peek, Draw, Clear, Copy, Present, Flush, Gamma, VisBegin, VisEnd
+#ifdef NGB_VR
+    , VrDraw
+#endif
+};
 
 struct Cmd {
     Op op;
@@ -89,6 +93,9 @@ struct Cmd {
     int32_t vs = -1, ps = -1;      // index in Batch::vs / ps: the shader changed
     int32_t quick = -1;            // index in Batch::quick: the frame's quick menu
     Surface s1, s2;
+#ifdef NGB_VR
+    VrBounds bounds;
+#endif
 };
 
 // a header copy as sent: data, when the call's own (a DrawVerticesUP's vertices: the title may reuse its memory once
@@ -248,6 +255,17 @@ public:
         cur_->cmds.push_back(c);
         if (!thread_ || cur_->cmds.size() >= kBatchCommands) Submit();
     }
+#ifdef NGB_VR
+    void RetainExtra(const State& s, uint32_t prim, uint32_t count, const uint8_t* indices, const VrBounds& bounds) override {
+        if (!retain_) return;
+        std::lock_guard lock(cap_);
+        SendState(s,count);
+        Cmd c{Op::VrDraw}; c.a=prim; c.c=count; c.bounds=bounds;
+        c.data=Put(indices,size_t(count)*2);
+        cur_->cmds.push_back(c);
+        if (!thread_ || cur_->cmds.size()>=kBatchCommands) Submit();
+    }
+#endif
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override {
@@ -2234,6 +2252,11 @@ private:
                 if (interp_ && pictures_ != 1) NoteDraw(c.a, c.b, c.c, c.d ? data : nullptr);   // (none between: not noted)
                 inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
                 break;
+#ifdef NGB_VR
+            case Op::VrDraw:
+                inner_->RetainExtra(state_,c.a,c.c,data,c.bounds);
+                break;
+#endif
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy:
                 inner_->Copy(c.s1, c.s2, c.a, c.b ? b.bytes.data() + c.b - 1 : nullptr,

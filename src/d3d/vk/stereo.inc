@@ -137,6 +137,17 @@ bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
         const char* value = std::getenv("NGB_VR_WORLD_SCALE");
         return value ? std::clamp(float(std::atof(value)), 0.01f, 10000.0f) : 1.0f;
     }();
+    if (draw.extra) {
+        bool admitted=false, parent=false;
+        for (const auto& view:eye_frame_->views.eyes) {
+            ngb::vr::NativeCamera camera;
+            if (!ngb::vr::makeNativeEye(draw.native,eye_origin_,view,scale,camera))
+                ngb_renderer_fatal("The VR visibility camera is invalid.");
+            admitted|=ngb::vr::visibleSphere(camera,draw.bounds.sphere);
+            parent|=ngb::vr::visibleSphere(camera,draw.bounds.parent);
+        }
+        if (!admitted || !parent) return false;
+    }
     if (!eye_camera_cached_ || draw.native.view != last_native_camera_.view ||
         draw.native.projection != last_native_camera_.projection) {
         if (!ngb::vr::makeNativeEye(draw.native, eye_origin_, eye_frame_->views.eyes[eye_target_->eye], scale, draw_eye_camera_))

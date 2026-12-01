@@ -276,6 +276,146 @@ To repeat the source checks, configure and run `tools/vr` as above. The two host
 
 The final source checks passed 2/2. With `NGB_VR=OFF`, all 205 compiler commands are byte-identical to `a9c5631`, and the complete flat Frame game builds. The comparison uses the same source/build paths and toolchain, swapping only the changed tracked source files in a private build copy. The flat title was not reinstalled.
 
+## Round 5: VR Visibility Set
+
+Updated 2026-12-02.
+
+The game culls map pieces to its own camera, so turning your head used to show holes where the ground should be and leave out cliffs, trees, a fence and a dojo wall. The VR title now draws those pieces from a second, VR-only set. The native frame keeps its own visibility, counts, capacities and storage exactly as the flat game has them.
+
+### How It Works
+
+Observers go into build-local copies of five generated files (`tools/vr_observers.py`, wired up only when `NGB_VR` is on). They're void calls that take guest registers and memory by value:
+
+| Hook | What It Records |
+| --- | --- |
+| `1CAD3C`, after the map piece test in `001CACA0` | The record, piece, group, native result and depth, plus copies of its world matrix and the published view and projection |
+| `1CB00D`, after each child part test in `001CB110` | Which parts the native frame rejected |
+| `308D00`, `308D2F`, `308D1D`, `308D69` in the bucket walk | Bucket begin and end and each queued node, so extras go in the native draw order |
+| `1CA7D9` in `001CA790` | The map frame boundary |
+| `36E139`, `36E146` | The RNG state address, for the audit only |
+
+At each bucket I decode the rejected parts myself (`src/d3d/vr_visibility.inc`): the mesh's vertex stream, its double-buffered dynamic stream, indices or push-buffer indices, render states, texture stages, material and the record's lights as `317DC0`/`318000` convert them. I never run a guest callback. Each decoded draw goes to the backend with `RetainExtra`, which records it in the retained frame as an extra draw with its own bounding sphere and its parent's. Nothing in that path writes guest memory; the candidates, pending packets and extra draws are host vectors.
+
+When an eye replays the frame, an extra draw is admitted if its sphere and its parent's sphere touch either eye's frustum. Both frusta come from that eye frame's located views, the same fov and pose the draw uses. The flat window and the identity diagnostic never draw extras, so identity parity is unchanged. With `NGB_VR_VISIBILITY_COMPARE=1` every natively visible piece is decoded too and compared with the draw the game actually made. Chapter 1 and the dojo decoded 18,152 native draws with no mismatch.
+
+It's on by default in the VR title. `NGB_VR_VISIBILITY=0` turns the whole set off and `=observe` keeps the observers and comparison without drawing anything.
+
+### What Stays Native
+
+Only the map piece path is widened. Callers of `001CB730` that mix update and draw keep native behaviour: `1A11EA`, `1A4D30`, `1AAB9C`, `1AC68F`, `19B178`, `1CA8D5`, `1CAB9F`, `1CB1A4`, and the `00311AF0` returns at `19BB26`, `1A616E`, `1A674E` and `24D9BD`. Each native rejection there is counted as `native-only-<pc>`. `1CA8D5` is the outer queue for characters and objects, so an enemy behind you still isn't drawn; the dojo fight logged up to 45 of those a frame. The decoder also leaves out, and counts, pieces with an applicable material override (up to 52 a frame in Chapter 1), fades (up to 14), texture transforms (up to 16), material scripts, vertex blending, programmable materials, target textures and a few malformed inputs. `RetainSeal` logs its own omissions every 120 frames as `[vr-vis-backend-omitted]`. Culled records carry the same light lists as visible ones; I checked every candidate's list at three points in Chapter 1.
+
+### Guest Parity
+
+Two independent runs can't be compared frame by frame here. Two flat runs of the same scripted dojo session already part ways at game frame 564, and a flat and a widened Chapter 1 run at frame 1168, even with the game's `srand` seeded to the same test value in every run. Pad timing, loading and lag frames move the game too, and the RNG is only one of the diverging inputs. I dropped the test seed hooks so the build has nothing that writes guest state.
+
+So the proof is paired inside one run. With `NGB_VR_GUEST_AUDIT=<file>`, every frame writes the queue counts (`BCD2F0`..`BCD2FC`), `C05E38`, `C05E3C`, the node pool's next pointer `954724`, the RNG state, a hash of the effect tables and a hash of the render-list storage (both queues, the whole node pool with its bucket heads, the counters and the published camera). While `<file>.on` exists, each VR hook snapshots all of that on entry and compares it on exit, and every emission writes its before and after rows to `<file>.native` and `<file>.wide`. The guest only runs between hooks, so if no hook changes that state, the game follows the path it would have taken without the VR set.
+
+| Run | Audited Frames | Hook Boundaries | VR Draws | Changes | Emission Rows |
+| --- | --- | --- | --- | --- | --- |
+| Chapter 1, walk and attacks | 8,872 | 790,848 | 170,440 | 0 | 42,739, identical |
+| Dojo, Phase 1 combat | 6,453 | 675,369 | 145,736 | 0 | 8,701, identical |
+
+The audit slows the game while it's on, so the cost numbers below come from a separate run without it.
+
+### Evidence
+
+I froze each run on one retained frame and captured both eyes at yaw 0, 45, 90, 135 and 180 and pitch +45 and -45, once with the extras hidden and once drawn. `tools/vr/compare_visibility.py --run <dir>` checks that each pair used the same retained frame, camera, fov and pose, then measures the change.
+
+In Chapter 1 every angle except looking down gains world. At yaw 90 and 135 a hole in the ground by the water, where the background showed through as a red and white smear, fills with water and rocks, and trees and a far cliff appear (166,468 and 155,177 changed pixels in the left eye). Pitch +45 adds the cliff-top bushes and trees (226,577) and yaw 0 adds the wooden fence above the waterfall. Pitch -45 is unchanged because nothing there was culled. In the dojo yaw 135 and 180 add the wall behind you, which natively showed the next room through it (263,111 and 122,652); the other angles were already complete.
+
+Repeated captures at each alternating fov (plus and minus 0.01 degrees) are pixel-identical in both scenes, with no period-two movement. Identity eyes match each other exactly and the canonical picture within 1/255 (mean 0.129383 in Chapter 1, 0.133369 in the dojo).
+
+The pictures are in `D:/code/ngb-vr/.claude/scratch/vr5/`: `r5-chapter/` and `r5-dojo/` (raw captures in `cap/`, `sequence.txt` naming each, audit files beside them) and side-by-side PNGs under `review/r5-chapter/` and `review/r5-dojo/`.
+
+### Cost
+
+Chapter 1 beside the waterfall, unfrozen, with the set switched on and off every 30 seconds (`NGB_VR_VISIBILITY_OFF_FILE`, test only), two windows each:
+
+| | On | Off |
+| --- | --- | --- |
+| Game fps | 60.01 | 60.01 |
+| Eye fps, missed | 72.00, 0 | 72.00, 0 |
+| GPU, both eyes | 6.324 ms | 6.065 ms |
+| Replay CPU per eye | 2.601 ms | 2.129 ms |
+| VR set on the game thread | 1.178 ms | 0 |
+| Stereo draws per eye | 364 | 292 |
+
+That's 137 extra map draws for 0.26 ms GPU, well inside the 13.889 ms period and in line with round 4's 5 to 7 ms. The frozen captures measured the same way: 7.030 against 7.197 ms GPU in Chapter 1 and 4.745 against 4.754 ms in the dojo, both at 72 eye fps with no missed frames.
+
+The host checks pass 2/2, including the new sphere test and an alternating-fov case that checks visibility and drawing share one fov snapshot. With `NGB_VR=OFF` all 205 flat compiler commands are byte-identical to `cbcc46c`.
+
+### Guest Boundary Trace
+
+The native camera path is `0003FA50` followed by `00042690` and `00311510`.
+It publishes the view at `977CE0`, projection at `977D20`, and FOV at `977E30`.
+I can't widen that global camera without changing script and targeting tests.
+`00311AF0` and `00311D10` both have callers in the script-condition dispatcher
+`00011840`; `00311AF0` also gates the targeting raycast at return PC `1510F2`.
+
+`001CB730` is the main render-bound predicate. It transforms a local sphere
+through its object matrix and the native view, writes native camera Z through
+optional EDX, then tests near, far and side bounds. The depth output is needed
+even for a rejected draw. Its confirmed render-list callers return to
+`1CA8D5`, `1CAB9F`, `1CAD3C`, `1CB00D`, `1CB1A4` and `19B178`.
+The map path is `001CACA0`: it consumes the 0x54-byte map-piece records registered
+by `00307F40` and `00307FD0`, then queues their parts. Registration selects loaded
+chunks and piece indices without a camera test.
+
+There are further draw-bound checks in `001ABF10` (return PC `1AC68F`) and
+`00311AF0` (return PCs `19BB26`, `1A616E`, `1A674E`, `24D9BD`). Three other
+`001CB730` callers, at return PCs `1A11EA`, `1A4D30` and `1AAB9C`, run
+once-per-frame callbacks before their draw callbacks, so they stay native.
+
+The apparent render-only boundary has feedback into later guest work:
+
+| Guest State | Producer and Consumer |
+| --- | --- |
+| `BCD2F0`, outer queue count | `001CA870` increments it after visibility admission and rejects at `0x180`. Records start at `8C2558`, with a 24-byte stride. |
+| `BCD2F8`, part queue count | `001CA870`, `001CACA0` and `001CB110` allocate from `8C1558`, with a 16-byte stride and a `0x100` limit. |
+| `BCD2F4`, `BCD2FC`, prior counts | `001CA790`, at `1CA7DE`, copies the current counts here before resetting them. |
+| Effect generation | `0005A7F0`, at `5B308` and `5B329`, tests both prior counts and can skip a block containing effect allocation and random generation at `5B422`. |
+| Effect lifetime | `000F8F10`, at `F8F9C`, tests the prior outer count against a record threshold, can clear its timer at offset `0x18`, then enters `000FA140` at `F8FD4`. |
+
+This is why the VR set can't just accept rejected draws in the native lists.
+Accepting every rejected draw changes that feedback before a queue fills.
+Decrementing a counter after an extra draw isn't safe either: these counters
+also select storage, and admitting a parent exposes child traversal that the
+native frame never performed. Reusing a slot would overwrite an earlier render
+record. So the native lists keep their own accounting and the VR set has
+separate storage.
+
+The other render capacities on that path are `C05E38` against `0x200`,
+`C05E3C` against `0x400`, and the node pool at `950A78`, whose next pointer is
+`954724`. `render_list.c` extends allocation through `00308BF0` by 4096 nodes,
+but the game's inlined allocators still stop at 768. The VR set never takes
+a node, and it never replaces a piece the native frame dropped for capacity:
+only a frustum rejection gets an extra draw.
+
+To reproduce the trace, generate the player's source and inspect the functions
+above in `recomp_0004.c`, `recomp_0008.c`, `recomp_0014.c` and `recomp_0016.c`.
+Search all generated files for `BCD2F0`, `BCD2F4`, `BCD2F8`, `BCD2FC` and calls
+to `001CB730`, `00311AF0`, `00311D10`, rather than limiting the search to the
+camera builder. Keep the generated source outside Git.
+
+## Round 6: Presentation Gate
+
+Updated 2026-12-02. Round 6 remains pending until round 5 passes and is committed.
+Fresh tracked eyes still replay the newest completed 60 Hz game frame.
+
+The interpolation adapter needs producer timestamps separate from renderer
+publication time, a conversion from XR predicted time to the same monotonic
+clock, and one retained pair and fraction latched for both eyes. Cuts, broken
+tapes and freeze transitions need a coherent snapshot fallback. Guest vblank,
+audio and input clocks stay unchanged.
+
+The flat interpolation path can't be enabled unchanged for retained eyes.
+`ReplayDraw` blends programmable position constants, while eye correction uses
+the retained draw's exact native VP inverse. The sampled destination camera
+must stay separate from that source camera. Retained input-assembler buffers
+also bypass the flat path's guest-header redirects, so CPU mesh interpolation
+needs to operate on compatible owned buffers. No display-cadence improvement
+is claimed here.
+
 ## Round 9: OpenXR Controller Input
 
 Updated 2026-12-02.
@@ -350,6 +490,6 @@ A pass requires all 37 samples, exact button/axis values, neutral focus loss, re
 
 ## Later Rounds
 
-Round 5 needs wider guest visibility: the eye FOV can expose geometry that the original game camera culled. Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 needs a semantic HUD plane, including the health and mission text currently skipped. Round 8 needs frame-latched menu/movie/cinema composition and camera-cut history policy. Menus aren't a usable VR interface yet.
+Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 needs a semantic HUD plane, including the health and mission text currently skipped. Round 8 needs frame-latched menu/movie/cinema composition and camera-cut history policy. Menus aren't a usable VR interface yet.
 
 The game camera's angles and height are unchanged. World scale is still a startup override; a live setting remains later work. The reached waterfall and dojo effects are covered, but I haven't established coverage of other water and haze areas from this inventory alone.

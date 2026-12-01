@@ -17,6 +17,13 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#ifdef NGB_VR
+#include <cmath>
+#include <chrono>
+#include <map>
+#include <set>
+#include <string>
+#endif
 
 #define D3D_FUNCS_TABLE   // (the names and stack sizes: NGB_D3D_TAKE)
 #include "d3d_funcs.h"
@@ -139,8 +146,16 @@ std::shared_ptr<gpu::VertexShader> ReadVertexShader(uint32_t decl, uint32_t func
     return vs;
 }
 
+#ifdef NGB_VR
+#include "vr_visibility_audit.inc"
+#include "vr_visibility.inc"
+#endif
+
 void Draw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     SyncDeferred();
+#ifdef NGB_VR
+    VisibilityAudit(g_state);
+#endif
     static bool nolight = std::getenv("NGB_D3D_NOLIGHT") != nullptr;   // debugging
     if (nolight) g_state.rs[gpu::kRsLighting] = 0;
     static bool nofog = std::getenv("NGB_D3D_NOFOG") != nullptr;       // debugging
@@ -160,6 +175,9 @@ void Draw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices)
                      g_state.rs[gpu::kRsRangeFogEnable]);
     }
     UpdateViewportConstants();
+#ifdef NGB_VR
+    vr_visibility::Native(g_state,prim,count,indices);
+#endif
     if (g_backend) g_backend->Draw(g_state, prim, start, count, indices);
 }
 
@@ -224,6 +242,9 @@ bool Before(int fn, Call c) {
         for (uint32_t o = 0; o < 0x400; o += 4) {
             uint32_t v = R32(c.r[ESP] + o);
             if (v == 0x00308D6Fu && !gpu::g_draw_node) gpu::g_draw_node = R32(c.r[ESP] + o + 4);
+#ifdef NGB_VR
+            if (v == 0x00308D23u && !gpu::g_draw_node) gpu::g_draw_node = R32(c.r[ESP] + o + 4);
+#endif
             if (v >= 0x11000 && v < 0x37A480 && n < 8) gpu::g_draw_stack[n++] = v;
             if (gpu::g_draw_node && n >= 8) break;
         }
@@ -686,6 +707,32 @@ void TakeInit() {
 }
 
 }  // namespace
+
+#ifdef NGB_VR
+extern "C" void ngb_vr_map_observe(unsigned record,unsigned piece,unsigned group,unsigned visible,unsigned depth) {
+    vr_visibility::Observe(record,piece,group,visible,depth);
+}
+extern "C" void ngb_vr_map_child(unsigned record,unsigned group,unsigned part,unsigned visible) {
+    vr_visibility::Child(record,group,part,visible);
+}
+extern "C" void ngb_vr_map_bucket(unsigned group,unsigned bucket,unsigned end) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    vr_visibility::Bucket(group,bucket,end!=0);
+}
+extern "C" void ngb_vr_map_mesh(unsigned mesh) { vr_visibility::mesh=mesh; }
+extern "C" void ngb_vr_map_node(unsigned arg,unsigned callback,unsigned priority,unsigned address) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    vr_visibility::Node(arg,callback,priority,address);
+}
+extern "C" void ngb_vr_map_frame_end() { vr_visibility::FrameEnd(); }
+extern "C" void ngb_vr_rng_observe(unsigned address) { vr_visibility::ObserveRandom(address); }
+extern "C" void ngb_vr_native_only(unsigned pc,unsigned rejected) {
+    if (rejected && vr_visibility::Enabled()) {
+        char why[40]; std::snprintf(why,sizeof why,"native-only-%06x",pc);
+        ++vr_visibility::omitted[why];
+    }
+}
+#endif
 
 extern "C" int d3d_hle_call(int fn, uint32_t regs[8]) {
     if (!g_started) {
