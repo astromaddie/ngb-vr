@@ -2,7 +2,7 @@
 
 2026-12-01
 
-This document records the first two implemented VR rounds and the ownership review for rounds 2 and 3. The implemented rounds add a build boundary, a pure renderer bridge, host-driven checks and a standalone OpenXR/Vulkan probe. They do not make the game renderer stereo yet.
+This document records the VR build boundary, bridge, OpenXR probe and retained renderer. Round 2 now owns the draw inputs and frame-start targets. The game renderer is still mono; the flat ownership checks come before the round 3 camera and XR connection.
 
 ## Round 0: Build Boundary and Bridge
 
@@ -84,7 +84,7 @@ These source facts come from the renderer and the source review that planned thi
 
 | Area | Current source fact | VR work still needed |
 |---|---|---|
-| Recorded work | `gpu::Recorded` stores ordered renderer operations and state; interpolation restores and replays batches. | Keep complete frame records and owned resource versions alive through both eye renders. |
+| Recorded work | `gpu::Recorded` stores ordered renderer operations and state; interpolation restores and replays batches. | Owned tapes, draw inputs and target baselines now exist; connect them to XR requests after the flat gates. |
 | Cameras | The renderer has view, projection and world state; the fixed-function and programmable vertex paths consume camera data differently. | Feed both eye cameras through every path and preserve camera-dependent outputs. |
 | Targets and effects | Shadow, refraction, haze, bloom, copies and temporal effects use renderer targets. | Inventory eye dependencies, shared work, feedback and history before replaying. |
 | Visibility | The game builds its own culling data from its camera. | Widen visibility for head movement without changing simulation or unrelated AI tests. |
@@ -93,27 +93,49 @@ These source facts come from the renderer and the source review that planned thi
 
 The probe is the base for later renderer rounds, not evidence that the game has stereo shader coverage, widened guest visibility, retained resources, semantic HUD composition, or a measured Frame GPU budget.
 
-## Rounds 2 and 3: Ownership Gate
+## Round 2: Retained Renderer Ownership
 
-On 2026-12-01 I traced the production replay path at `31afc5d`. I stopped at the agreed renderer-rewrite gate. The command tape is reusable, but its resources and the backend's active frame are not an owned snapshot. Extending its lifetime alone would let an eye replay read newer guest memory and alter the next canonical game frame. This is a source-level finding, not a measured stereo failure.
+Updated 2026-12-01.
 
-The decisive case is a visibility test spanning two canonical batches. `Recorded::Run` executes each batch and releases the PFIFO gate (`src/d3d/gpu/threaded.cpp:571`). That progress must continue while the guest prepares a frame, since the guest can wait for GPU progress before presenting. A display-rate replay may therefore arrive between `VisibilityBegin` and `VisibilityEnd`.
+I kept the existing `Recorded` command tape and Vulkan renderer. With `NGB_VR` enabled, `NGB_VR_RETAIN=1` retains the newest completed frame. The canonical renderer still executes batches and releases PFIFO progress as before. The recorder owns the starting `State`, headers, `Peek` and ordered batches. It keeps a separate tape for the next frame while the completed one remains available for replay.
 
-`VulkanBackend::SetReplay` only changes replay mode and synchronizes stale replay targets (`src/d3d/vk/backend.cpp:624`). Replay visibility commands return early, but they don't clear or save the canonical `vis_on_`. `Draw` still begins queries whenever `vis_on_` is true (`backend.cpp:4565`), and `VisResults` adds those results to the guest's test. Calling the current replay in that interval would count eye geometry in the canonical visibility result. Copying vertex buffers doesn't fix that boundary.
+Each canonical draw copies the ranges produced by the input assembler, including every consumed stream, converted or gathered vertices, UP data and indices. The copy happens where the draw consumes them, so a later write to the same guest address cannot change the retained draw. The original view, projection, worlds and shader constants travel in the tape's state changes.
 
-The other ownership gaps are:
+Texture bindings retain the exact resolved GPU image and its lifetime token. This includes the palette and texture-pack version used by the canonical draw. Cache replacement retires the old image, but cannot free it while a retained frame holds it. Render-target bindings keep their dependency and the original invalidation decision instead of pinning a canonical output image. Replay resolves those dependencies against its own target map.
 
-| Boundary | Source Evidence | Required Change |
-|---|---|---|
-| Guest resources | `HeaderCopy` owns header words and optionally a borrowed host pointer. `ResourceHost` otherwise reads guest memory (`gpu/headers.h`). `KeepVertices` only covers selected stream-0 fixed-function meshes (`threaded.cpp:1079`). | Retain every consumed stream range and resource version at the original draw, including reuse within one frame. Keep UP data alive with its owning batch. |
-| Textures and palettes | `BindTexture` reads `HostPtr(d.data)` and palette guest memory directly (`backend.cpp:2557`, `:2600`), bypassing header host copies. | Route reads through retained versions or retain resolved immutable GPU resources. A header-only adapter cannot cover these reads. |
-| Target history | `SyncReplayTargets` copies the current canonical colour targets into a replay namespace (`backend.cpp:1743`). It doesn't retain frame-start colour/depth history. `BindTexture` can invalidate every replay namespace when guest memory is reused (`backend.cpp:2483`). | Own a target baseline for the retained frame, including required depth and feedback inputs. Reset each eye's working targets from that baseline for repeated display frames. Canonical writes and invalidation must not change it. |
-| Backend frame state | `Replay` saves `State`, headers and `Peek` (`threaded.cpp:721`). `Present` also changes HUD histories, classification and guest-visible frame counters (`backend.cpp:5426` through `:5448`). | Separate canonical frame completion from eye submission and isolate the mutable state needed to suspend and resume a partial canonical frame. |
-| GPU lifetime | `EndFrame` recycles command buffers, descriptor pools and upload-ring slots after fences (`backend.cpp:1527`). Image retirement uses the backend frame count. | Retained ownership must outlive both CPU replay and its last GPU consumer. Keep the existing fence-protected submission slots; don't retain their transient bindings as persistent packets. |
+The frame-start baseline owns copies of colour, depth, stencil and feedback targets, plus the glow and quick-menu scratch images. Each replay starts with a fresh working copy. It cannot accumulate a temporal effect into its next replay or mutate the next canonical frame's targets. Draw classification, HUD history, quality, effective quick-menu state and draw order also start from that frame's history. Each draw latches the bloom and aspect settings used for its geometry and effects. Canonical draws upload the captured bytes too, closing the gap between taking a copy and consuming it.
 
-The smallest safe redesign stays inside the existing renderer. Keep `Cmd`, the ordered tape, assembly and shader generation. Add immutable consumed-resource versions and a retained target baseline, then introduce separate canonical and eye frame contexts for query state, render history and submission. One backend owner can service XR requests between canonical batches without holding renderer or queue locks across `xrWaitFrame`. A second backend instance would still need the same retained resource and target baseline contract; it doesn't make those inputs immutable.
+Canonical and replay submissions have separate command pools, command buffers, upload rings, descriptor pools, fences and query state. The completed frame's uploads and baseline copies precede replay on the shared queue. Switching preserves the next canonical command buffer, including an open rendering scope and its attachment bindings. A logical visibility test stays with the canonical context. The replay has no visibility query pools and never publishes guest reports or frame counters. Its terminal `Present` selects the raw front target; it does not call the flat presenter or advance the canonical HUD and presentation histories.
 
-Before stereo, the production replay needs an identity comparison while the guest reuses buffer and texture addresses, plus a query check that interrupts a canonical test between batches. Replaying one retained frame repeatedly must leave its starting targets unchanged. These gates are still open. There are no round-2/3 eye images, eye-rate measurements, missed-frame counts or GPU timings to report, and no flat/skip policy has been implemented. The round-1 probe numbers above describe only the probe.
+The first implementation waits for replay GPU work before releasing its working targets. It also allocates fresh target copies for each replay. Those are deliberate correctness costs to measure before a display-rate path reuses working allocations. Nothing retains transient descriptor sets or upload-ring offsets as persistent draw resources.
+
+### Flat Ownership Checks
+
+`NGB_VR_RETAIN_CHECK=1` enables the production gate. Use `NGB_D3D_THREAD=1`, `NGB_D3D_SYNC_COMPILE=1`, render scale 1 and MSAA 1. Set `NGB_VR_RETAIN_FROM` to a canonical frame number, or set `NGB_VR_RETAIN_TRIGGER` to a path and create that file once gameplay is ready. The trigger is consumed once. The next three frames retain their raw canonical front pictures. `NGB_VR_RETAIN_DUMP` names an existing directory for canonical and replay PPMs. GPU readbacks run only for this diagnostic.
+
+The diagnostic splits a recording immediately before the game's visibility-test end. The preceding batch contains its normal gameplay draws. With the real canonical test still open, I read its completed sample-count prefix, replay the retained frame three times, and compare the suspended query state and prefix after each replay. When the original test ends, its usual `VisResults` path checks the final numeric count and writes the original guest report once. The game still supplies the test and its report address.
+
+`NGB_VR_RETAIN_EVICT=1` adds cache-retirement stress to those checked frames. It retires their resolved texture images through the normal cache path. Later canonical draws upload new images at the same guest keys, while the retained frame must keep its original versions. This is forced GPU-cache retirement; it doesn't alter guest texture bytes. The reuse log separately counts vertex ranges whose guest bytes changed and texture bindings whose cache versions were retired or replaced.
+
+On 2026-12-01 I ran the gate in Chapter 1 as the separate flat Steam title `NGBFrameVR2`. It used its own state and the existing installed game directory as input. The final gate binary's SHA-256 was `2a3844c5073b4aa7a75ffd7b68f3ec0a6c4bf19b3227f9012f8c1634da2c736c`.
+
+| Measurement | Result |
+| --- | --- |
+| Canonical frames | 17737, 17738, 17739 |
+| Draws per retained frame | 381, 382, 382 |
+| Replays | 6 per frame, 18 total |
+| Raw picture | 720x480 BGRA, 1,382,400 bytes |
+| Different bytes, mean absolute error, maximum error | 0 in every comparison |
+| Colour/depth/stencil, feedback and helper baseline | Same hash before and after every replay |
+| Guest vertex ranges checked | 369, 370, 370 per frame; 2 overwritten by later replays |
+| Retired texture images | 67 per frame |
+| Retired/replaced texture bindings | 350, 351, 351 per frame |
+| Open guest visibility tests interrupted | 6; tests 634 through 639 |
+| Final guest query counts before/after replay | 162/162, 0/0, 162/162, 0/0, 162/162, 0/0 |
+
+I inspected the pictures. They show Ryu beside the Chapter 1 cliff and waterfall, with terrain, water, effects and the health bar intact. The canonical and replay pictures match exactly. The hashes for the three full starting baselines were `a008e78a37b27d9c`, `9c89f1b46d21ae56` and `f67861f417e756c4`. Earlier checks also matched 18 pictures across six frames, but didn't interrupt an active query; those weren't accepted as query evidence.
+
+CTest passed 1/1. I configured and compiled the flat renderer from the pre-change source and the changed source with `NGB_VR=OFF`: all 205 compile commands were identical. The full VR-enabled AArch64 game linked and passed the package ELF checks. These are ownership checks, not stereo or eye-rate evidence.
 
 ### Native Camera Boundary
 
@@ -123,7 +145,7 @@ The existing dominant-camera selection is useful but isn't an unconditional came
 
 Eye injection must update the fixed-function WVP path, all skinned world-view matrices, projection and view-space lights together (`backend.cpp:4353` through `:4400`). The shader preserves precise position arithmetic for EQUAL-depth passes. Each eye must use one located pose/FOV through matrix construction and submission, with its native camera captured alongside the draws. Alternating runtime FOV and moving-head checks belong at that boundary.
 
-I reran the existing host checks with GCC 13.3.0 on 2026-12-01: CTest passed 1/1. Reproduce them with the `tools/vr` commands above. They check the bridge and matrix protocol, not retained rendering. This review changes documentation only, so the flat Frame source list and compile options are unchanged; I haven't regenerated a compile database for this review.
+The native camera and fixed-function eye injection are the next round. No eye matrices have been applied to game draws yet.
 
 ### Dependencies for Rounds 4 Through 8
 
@@ -133,6 +155,6 @@ Round 5 still needs guest visibility widening; replay cannot recover culled geom
 
 ## Later Rounds
 
-The main open questions are whether every reached programmable shader can be transformed from the game's camera to an eye camera, which resources need snapshots at their consumption point, and how to widen game visibility without changing game logic. Later rounds also need to classify target graphs, shadows, water, haze, bloom and temporal history; extract or anchor HUD and menus; and preserve cuts, movies, fades and pauses.
+The main open questions are whether every reached programmable shader can be transformed from the game's camera to an eye camera, how to classify eye-dependent render targets, and how to widen game visibility without changing game logic. Later rounds also need to classify target graphs, shadows, water, haze, bloom and temporal history; extract or anchor HUD and menus; and preserve cuts, movies, fades and pauses.
 
 The pure matrices need identity-eye and runtime image checks before they become the renderer's production camera path. A later timing round should compare the 60 Hz game tick with the runtime's 72/90 Hz display periods. Performance choices, including multiview and render scale, depend on measured stereo cost on the Frame. No refresh-rate request or mid-session swapchain recreation belongs in this probe.
