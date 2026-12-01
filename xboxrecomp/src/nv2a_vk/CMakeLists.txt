@@ -6,8 +6,11 @@ if(NOT EXISTS ${TP}/volk/volk.c)
     message(FATAL_ERROR "nv2a_vk: run third_party/fetch.sh first")
 endif()
 
-# GLib, or on Android (no GLib) the slice of it the NV2A code uses (shim/glib-lite)
-if(ANDROID)
+# GLib, or on Android (no GLib) the slice of it the NV2A code uses (shim/glib-lite).
+# XBOXRECOMP_NV2A_GLIB_LITE picks the slice elsewhere too: the Steam Frame's
+# sysroot has GLib 2.66, older than the 2.68 g_memdup2 the renderer calls.
+option(XBOXRECOMP_NV2A_GLIB_LITE "Use shim/glib-lite instead of the system GLib" OFF)
+if(ANDROID OR XBOXRECOMP_NV2A_GLIB_LITE)
     set(NV2A_GLIB_LITE ON)
     set(NV2A_GLIB)
 else()

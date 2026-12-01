@@ -620,7 +620,7 @@ static bool create_logical_device(PGRAPHState *pg, Error **errp)
     };
 
     bool require_draw_features = true;
-#if defined(__APPLE__) || defined(__ANDROID__)   /* (Mali and Adreno lack some: the Direct3D renderer does not use them) */
+#if defined(__APPLE__) || (defined(__linux__) && defined(__aarch64__))   /* (Mali and Adreno, the Frame's Turnip too, lack some: the Direct3D renderer does not use them) */
     const char *renderer = getenv("NGB_RENDERER");
     require_draw_features = !renderer || strcmp(renderer, "d3d")
                          || getenv("NGB_D3D_KEEP_NV2A");
