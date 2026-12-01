@@ -148,7 +148,7 @@ namespace ngb::vr
 
     void PresentClock::observe(int64_t sampleNs, int64_t newestNs) noexcept
     {
-        constexpr int64_t margin = 3'000'000, least = 8'000'000, most = 100'000'000, stall = 50'000'000;
+        constexpr int64_t margin = 3'000'000, least = 8'000'000, most = 100'000'000, stall = 60'000'000;
         if (newestNs != lastNewestNs) {
             // A new frame: how late after its vblank it arrived, and how far it
             // is from the frame before. The next frame needs both covered. A load

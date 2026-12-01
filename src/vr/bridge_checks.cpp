@@ -59,10 +59,10 @@ namespace
             timing.predictedDisplayTimeNs = 1'100'000'000 + int64_t(f) * display_ns + lead;
             timing.predictedDisplayPeriodNs = display_ns;
             timing.waitedMonotonicNs = waited;
-            // The renderer keeps the three newest sealed frames.
+            // The renderer keeps the five newest sealed frames.
             std::vector<int64_t> kept;
             for (size_t k = 0; k < stamps.size(); ++k) if (sealed[k] <= waited) kept.push_back(stamps[k]);
-            if (kept.size() > 3) kept.erase(kept.begin(), kept.end() - 3);
+            if (kept.size() > 5) kept.erase(kept.begin(), kept.end() - 5);
             const int64_t sample = clock.sample(timing);
             const auto pick = ngb::vr::pickPresent(kept.data(), kept.size(), sample);
             clock.observe(sample, kept.back());

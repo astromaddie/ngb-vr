@@ -731,7 +731,7 @@ private:
                 if (vr_interp_) {
                     VrSealPair(*retained_building_);
                     if (retained_complete_) retained_older_.push_back(std::move(retained_complete_));
-                    while (retained_older_.size() > 2) {
+                    while (retained_older_.size() > kVrOlder) {
                         DropRetained(retained_older_.front());
                         retained_older_.pop_front();
                     }
@@ -1075,8 +1075,10 @@ private:
     uint32_t retained_frame_ = 0, retained_batches_ = 0;
     uint32_t retained_last_query_ = 0;
     std::unique_ptr<RetainedTape> retained_building_, retained_complete_;
-    // Round 6: the two frames published before the newest, and the display
+    // Round 6: the frames published before the newest (a frame can arrive up
+    // to 50 ms after its vblank, so four cover the delay), and the display
     // frame's pick (VrPick).
+    static constexpr size_t kVrOlder = 4;
     std::deque<std::unique_ptr<RetainedTape>> retained_older_;
     const bool vr_interp_ = [] {
         const char* v = std::getenv("NGB_VR_INTERP");
