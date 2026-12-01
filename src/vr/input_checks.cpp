@@ -69,14 +69,16 @@ int main() {
     state.buttons = 1u << ViewButton; controller.update(state, 5);
     state.buttons = 0;
     require(controller.update(state, 6.2).recenter, "late release still a hold");
-    for (bool viewFirst : {false, true}) {
+    for (bool viewFirst : {false, true}) for (bool releaseViewFirst : {false, true}) {
         controller.reset(); state.buttons = 0; controller.update(state, 10);
         state.buttons = 1u << (viewFirst ? ViewButton : Menu); controller.update(state, 11);
         state.buttons |= (1u << ViewButton) | (1u << Menu);
         result = controller.update(state, 12.5);
         require(!result.recenter && result.pad.wButtons == 16, "Menu wins over system hold");
-        state.buttons = 1u << ViewButton;
-        require(controller.update(state, 13).pad.wButtons == 0, "View remains consumed after Menu release");
+        state.buttons = 1u << (releaseViewFirst ? Menu : ViewButton);
+        result = controller.update(state, 13);
+        require(!result.recenter && result.pad.wButtons == (releaseViewFirst ? 16 : 0),
+                "neither chord release order dispatches View");
         state.buttons = 0;
         require(controller.update(state, 13.1).pad.wButtons == 0, "no queued Back after chord");
     }

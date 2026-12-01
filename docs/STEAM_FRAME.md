@@ -96,7 +96,7 @@ Turnip (Mesa 27.0.0-devel, Adreno 750, Vulkan 1.4.363) has everything both rende
 
 ## What's left
 
-- Controller bindings for the Frame's controllers, then VR.
+- Physical controller verification for the flat title, and the remaining VR presentation rounds below.
 - The arcade programs (NinjaTrilogy, NinjaTomoe) aren't in the package yet: run `tools/pipeline_trilogy.sh` and `tools/pipeline_trilogy.sh tomoe`, then build and ship them beside the game.
 
 ## VR bring-up
@@ -189,3 +189,36 @@ The final Chapter 1 capture draws all 12 programmable draws that the sharp-eyes 
 Set `NGB_VR_INVENTORY_DIR` to an existing private diagnostic directory to dump reached vertex programs and their first retained matrices/constants, including cache hits. `[xr-draw]` reports treatment and reason; a swapchain capture lists each draw and resolved scene input. `[xr-program]` records the actual corrected pipeline and scene-coordinate mask. Normal logs deduplicate recurring draw classifications.
 
 The final host checks passed 2/2. The complete flat Frame game builds with `NGB_VR=OFF`, and its 205 compiler commands match `a9c5631` byte for byte. This check uses a private build copy; the installed flat title stays untouched.
+
+### Round 9: Frame Controllers, 2026-12-02
+
+The VR game reads OpenXR actions directly into Xbox port 0. It doesn't open an SDL controller or require Steam Input. I use `XR_VALVE_frame_controller_interaction` and `/interaction_profiles/valve/frame_controller_valve`, the same profile as the probe. Steam owns its system button.
+
+| Frame Control | Xbox Input or VR Action |
+| --- | --- |
+| Right A, B, X, Y | A, B, X, Y |
+| Left D-Pad | D-Pad |
+| Left Stick | Left Stick, Including Click |
+| Right Stick | Right Stick, Including Click; the Game's Camera |
+| Left Trigger | Left Trigger, Analog |
+| Right Trigger | Right Trigger, Analog |
+| Left Bumper | Black, Matching the Existing Flat Map |
+| Right Bumper | White, Matching the Existing Flat Map |
+| Right Menu | Start; Takes Priority over View |
+| Left View, Short Press | Back on Release; B in Menus |
+| Left View, Hold for 1 s | Recentre Once; Suppresses the Short Press |
+| Menu + View | Start Only; No Recentre or Delayed Back |
+| Left and Right Grips | Reserved; No Xbox Button |
+| Game Rumble | Both Controllers |
+
+The View hold follows the shared controller standard. It resets horizontal position and heading in the XR reference space. The game's camera angles and height stay unchanged. Stick clicks keep their Xbox meanings. Releasing Menu while View is still held doesn't turn the chord into a recentre. After focus returns, all buttons, sticks, triggers and grips must return to neutral before the pad rearms.
+
+Rumble runs through the shared `sfvr` haptics queue. `NGB_VR_HAPTICS` sets startup strength from 0 to 1, default 0.6. Focus loss clears input and stops both haptic outputs. A View tap produces a 90 ms pulse so the 60 Hz game can see it. The normal launcher no longer sets `NGB_NO_SETTINGS`: it already starts without `--settings`, and removing that variable lets settings save normally.
+
+The flat `NGBFrame` keeps its SDL route: Frame pair, Steam Input's stock Gamepad layout, virtual Xbox pad, SDL, then the game's existing bindings. The Frame pair is Steam controller type 21, which the installed client always routes through Steam Input. Its virtual gamepad is `28de:11ff`; the installed SDL mapping covers both sticks, analog triggers, bumpers, face buttons, D-Pad, Start, Back and clicks. No replacement SDL mapping or forced per-title override is needed. In Steam's Controller Layout, Gamepad is the matching template if a custom layout has replaced it.
+
+I checked a fresh private flat Steam title with the packaged launcher and no `--settings` or `NGB_NO_SETTINGS`. It entered the game and reached 60 fps. The Frame pair wasn't connected to Steam during that check, so physical flat input remains a separate check. I didn't change the installed flat title, its state, or its game files.
+
+The VR diagnostic accepted all 22 suggested paths. Its runtime inventory reported 20 bound input actions; Steam's saved binding JSON also contained both haptic outputs. All 37 scripted action samples reached the production game pad, including focus loss, neutral rearming and Menu priority. The session ended cleanly after 2100 XR frames with zero predicted-time gaps. These are controller-routing measurements, not gameplay or compositor timing claims. The host checks cover rumble calls without buzzing the controllers during a scripted run. See [round 9's architecture and reproduction notes](VR_ARCHITECTURE.md#round-9-openxr-controller-input).
+
+The round 9 package is a separate artifact for integration. The installed `NGBFrameVR` wasn't replaced. Temporary Steam titles `NGBFrameVR9` and `NGBFrameFlat9` were removed after their checks. HUD and menu composition still depend on rounds 7 and 8.

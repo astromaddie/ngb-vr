@@ -165,7 +165,7 @@ void logInputBindings() {
             std::fprintf(stderr, "[xr-input] %s profile=%s\n", hand, pathName(state.interactionProfile).c_str());
     }
     unsigned bound = 0;
-    for (size_t n = 0; n < actions.size(); ++n) {
+    for (size_t n = 0; n < 20; ++n) {
         XrBoundSourcesForActionEnumerateInfo info{XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO};
         info.action = actions[n];
         uint32_t count = 0;
@@ -177,7 +177,7 @@ void logInputBindings() {
         }
     }
     logged_sources = true; // Profile-change events request another inventory.
-    std::fprintf(stderr, "[xr-input] bound actions=%u/%zu\n", bound, actions.size());
+    std::fprintf(stderr, "[xr-input] bound inputs=%u/20; haptic outputs suggested=2\n", bound);
 }
 void suspendInput() {
     controller.reset();
