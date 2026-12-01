@@ -42,14 +42,30 @@ struct QuickPeek {
     int version_w = 0, version_h = 0;   // the text's size in it
     uint8_t crosshair = 0;              // Bow Crosshair shown (src/camera.c ngb_bow_aiming): 1 a bow, 2 the Strongbow
     std::vector<uint32_t> crosshair_px; // its picture once made (kCrosshairSize square), else empty
+#ifdef NGB_VR
+    uint8_t vr_scene = 0;               // round 8, the producer's own state this frame: kVrScene* bits
+    int8_t vr_camera = -1;              // which camera record the frame's view came from (camera_to_view)
+#endif
 };
 
 #ifdef NGB_VR
 // The backend owns the resolved resources and starting targets. The recorder owns
 // the command tape. Neither half may be recycled while a replay is using it.
+// Round 8: what the producer was showing when the frame was drawn.
+enum : uint8_t { kVrSceneMovie = 1, kVrSceneMenu = 2, kVrSceneEvent = 4, kVrScenePlay = 8 };
+// How a retained frame is presented in the headset, latched when it is sealed.
+enum : uint8_t { kPresentWorld = 0, kPresentPanel = 1, kPresentMovie = 2, kPresentCinema = 3 };
 struct RetainedFrame {
     virtual ~RetainedFrame() = default;
     bool check = false;
+    uint8_t present_as = kPresentWorld, producer = 0;
+    int8_t camera_record = -1;
+    bool world = false;          // it has the main world camera
+    bool cut = false;            // its main camera isn't a continuation of the frame before's
+    // The game's own full-screen fade over a world frame, shared by every layer:
+    // black or white and its coverage (0 none). Not drawn in the eyes.
+    float fade_alpha = 0;
+    uint8_t fade_white = 0;
     // The HUD layer this frame feeds (classified at seal): its draw count, its
     // shape and the Bow Crosshair's aim, as tangents from the native projection.
     uint32_t hud_generation = 0, hud_draws = 0;

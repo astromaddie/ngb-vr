@@ -43,6 +43,51 @@ namespace ngb::vr
         return uprightQuad(origin.positionMeters, rotate(origin.orientation, {rightTan, -downTan, -1.0f}), distanceMeters, out);
     }
 
+    bool yawAnchor(const LocatedViews& views, float distanceMeters, Pose& out) noexcept {
+        if (views.count != 2) return false;
+        std::array<float,3> middle{};
+        for (int i=0;i<3;++i)
+            middle[size_t(i)] = (views.eyes[0].pose.positionMeters[size_t(i)]+views.eyes[1].pose.positionMeters[size_t(i)])*0.5f;
+        auto forward = rotate(views.eyes[0].pose.orientation, {0,0,-1});
+        forward[1] = 0;
+        if (forward[0]*forward[0] + forward[2]*forward[2] < 1e-6f) forward = {0,0,-1};   // looking straight up or down
+        return uprightQuad(middle, forward, distanceMeters, out);
+    }
+
+    bool screenLayerView(const Pose& screen, float width, float height, const std::array<float,3>& eye, View& out) noexcept {
+        if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0) return false;
+        const auto& q = screen.orientation;
+        const std::array<float,4> inverse{-q[0], -q[1], -q[2], q[3]};
+        const std::array<float,3> offset{eye[0]-screen.positionMeters[0], eye[1]-screen.positionMeters[1], eye[2]-screen.positionMeters[2]};
+        const auto local = rotate(inverse, offset);   // the eye in the screen's frame; +Z is in front of it
+        const float d = local[2];
+        if (!std::isfinite(d) || d < 0.05f) return false;
+        out.pose.orientation = q;
+        out.pose.positionMeters = eye;
+        out.fov.angleLeft = std::atan((-0.5f*width - local[0]) / d);
+        out.fov.angleRight = std::atan((0.5f*width - local[0]) / d);
+        out.fov.angleUp = std::atan((0.5f*height - local[1]) / d);
+        out.fov.angleDown = std::atan((-0.5f*height - local[1]) / d);
+        return std::isfinite(out.fov.angleLeft) && std::isfinite(out.fov.angleRight) &&
+               std::isfinite(out.fov.angleUp) && std::isfinite(out.fov.angleDown);
+    }
+
+    bool makeCinemaEye(const NativeCamera& native, uint32_t eye, float half, float convergence, NativeCamera& out) noexcept {
+        if (eye > 1 || !std::isfinite(half) || !std::isfinite(convergence) || convergence <= 0) return false;
+        if (std::abs(native.projection[11]) < 0.5f || std::abs(native.projection[15]) > 0.001f) return false;
+        out = native;
+        // Row vectors: the eye moves ex along view-space x, so x' = x - ex.
+        const float ex = eye ? half : -half;
+        for (int r = 0; r < 4; ++r) out.view[r*4+0] -= ex * native.view[r*4+3];
+        // Shift the picture by s in NDC: x_clip' = x_clip + s * w. A point
+        // straight ahead at the convergence distance lands where it did.
+        const float s = ex * native.projection[0] / convergence;
+        for (int r = 0; r < 4; ++r) out.projection[r*4+0] += s * native.projection[r*4+3];
+        for (float v : out.view) if (!std::isfinite(v)) return false;
+        for (float v : out.projection) if (!std::isfinite(v)) return false;
+        return true;
+    }
+
     bool visibleSphere(const NativeCamera& camera, const std::array<float,4>& sphere) noexcept {
         // D3D row-vector clip planes. A negative radius is the game's uncullable marker.
         if (sphere[3]<0) return true;

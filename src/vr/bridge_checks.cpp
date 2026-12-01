@@ -320,8 +320,73 @@ namespace
     }
 }
 
+namespace
+{
+    // Round 8: the world-locked screen, its layer views and the stereo cinema.
+    void checkCinema()
+    {
+        auto axis = [](float x, float y, float z, float degrees) {
+            const float h = degrees * 0.00872664626f;
+            return std::array<float,4>{x*std::sin(h), y*std::sin(h), z*std::sin(h), std::cos(h)};
+        };
+        ngb::vr::LocatedViews views{};
+        const auto head = quatMul(quatMul(axis(0,1,0,30), axis(1,0,0,-25)), axis(0,0,1,20));
+        views.eyes[0].pose.orientation = views.eyes[1].pose.orientation = head;
+        views.eyes[0].pose.positionMeters = {-0.032f, 1.5f, 0.0f};
+        views.eyes[1].pose.positionMeters = {0.032f, 1.5f, 0.0f};
+        ngb::vr::Pose screen;
+        check(ngb::vr::yawAnchor(views, 3.0f, screen), "the cinema anchor has a pose");
+        check(near(screen.positionMeters[1], 1.5f), "the cinema sits at head height whatever the head's pitch");
+        check(near(rotated(screen.orientation, {1, 0, 0})[1], 0.0f) && near(rotated(screen.orientation, {0, 0, 1})[1], 0.0f),
+              "the cinema is upright, with no pitch or roll");
+        const float dx = screen.positionMeters[0], dz = screen.positionMeters[2];
+        check(near(std::sqrt(dx*dx + dz*dz), 3.0f) && near(std::atan2(-dx, -dz), 30.0f * 0.01745329252f, 1e-3f),
+              "the cinema is 3 m out along the head's yaw");
+        // The layer views from a screen straight ahead of eyes 64 mm apart.
+        views.eyes[0].pose.orientation = views.eyes[1].pose.orientation = quatMul(axis(1,0,0,-25), axis(0,0,1,20));
+        check(ngb::vr::yawAnchor(views, 3.0f, screen), "a straight-ahead cinema has a pose");
+        ngb::vr::View left, right;
+        check(ngb::vr::screenLayerView(screen, 3.6f, 2.025f, views.eyes[0].pose.positionMeters, left) &&
+              ngb::vr::screenLayerView(screen, 3.6f, 2.025f, views.eyes[1].pose.positionMeters, right), "both eyes see the screen");
+        // Each FOV edge lands on the screen's edge: a ray through the left edge
+        // at the eye's own position hits x = -1.8 m in the screen's frame.
+        const float half = std::atan(1.8f / 3.0f);
+        check(near(left.fov.angleRight - left.fov.angleLeft, right.fov.angleRight - right.fov.angleLeft, 1e-3f) &&
+              near(left.fov.angleRight + left.fov.angleLeft, std::atan(1.832f/3.0f) - std::atan(1.768f/3.0f), 1e-4f) &&
+              left.fov.angleRight > half - 0.02f, "the screen spans about 62 degrees from 3 m");
+        check(left.fov.angleRight > right.fov.angleRight && left.fov.angleLeft > right.fov.angleLeft,
+              "the left eye sees the screen further to its right");
+        check(near(left.fov.angleUp, -left.fov.angleDown) && near(left.fov.angleUp, std::atan(1.0125f / 3.0f), 1e-3f),
+              "the screen's height comes from its shape");
+        check(!ngb::vr::screenLayerView(screen, 3.6f, 2.0f, {0, 1.5f, -6.0f}, left), "an eye behind the screen is refused");
+
+        // The game's D3D camera, left-handed: x right, +z forward.
+        ngb::vr::NativeCamera native{};
+        native.view = {1,0,0,0, 0,1,0,0, 0,0,1,0, 2,3,4,1};
+        native.projection = {1.2f,0,0,0, 0,1.6f,0,0, 0,0,1.001f,1, 0,0,-0.1f,0};
+        auto ndc = [](const ngb::vr::NativeCamera& c, std::array<float,3> p) {
+            float v[4]{}, out[4]{};
+            for (int k = 0; k < 4; ++k) v[k] = p[0]*c.view[0*4+k] + p[1]*c.view[1*4+k] + p[2]*c.view[2*4+k] + c.view[12+k];
+            for (int k = 0; k < 4; ++k) out[k] = v[0]*c.projection[k] + v[1]*c.projection[4+k] + v[2]*c.projection[8+k] + v[3]*c.projection[12+k];
+            return std::array<float,2>{out[0]/out[3], out[1]/out[3]};
+        };
+        ngb::vr::NativeCamera eyes[2];
+        check(ngb::vr::makeCinemaEye(native, 0, 0.032f, 3.0f, eyes[0]) && ngb::vr::makeCinemaEye(native, 1, 0.032f, 3.0f, eyes[1]),
+              "both cinema eyes are made");
+        const auto onScreen = ndc(native, {-2, -3, -1}), l0 = ndc(eyes[0], {-2, -3, -1}), r0 = ndc(eyes[1], {-2, -3, -1});
+        check(near(l0[0], onScreen[0]) && near(r0[0], onScreen[0]) && near(l0[1], onScreen[1]),
+              "what is 3 m from the camera sits on the screen in both eyes");
+        const auto lf = ndc(eyes[0], {-2, -3, 26}), rf = ndc(eyes[1], {-2, -3, 26});
+        check(lf[0] < rf[0] && near(lf[1], rf[1]), "farther things sit behind the screen, with no vertical disparity");
+        const auto ln = ndc(eyes[0], {-2, -3, -3}), rn = ndc(eyes[1], {-2, -3, -3});
+        check(ln[0] > rn[0], "nearer things come out in front of it");
+        check(!ngb::vr::makeCinemaEye(native, 2, 0.032f, 3.0f, eyes[0]), "only two eyes");
+    }
+}
+
 int main()
 {
+    checkCinema();
     checkTiming();
     checkMatrices();
     checkNativeCamera();

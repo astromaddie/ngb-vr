@@ -2278,6 +2278,9 @@ loc_0003FA6C: ;
     esp += 4; return; /* ret */
 
 loc_0003FA72: ;
+#ifdef NGB_VR
+    { extern volatile int ngb_vr_camera_record; ngb_vr_camera_record = (int)eax / 0x910; }   /* VR round 8 */
+#endif
     edx = eax + 0x4B3890;
     SET_LO8(eax, MEM8(eax + 0x4B4102));
     MEM32(esp + 4) = edx;

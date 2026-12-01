@@ -201,7 +201,33 @@ public:
     ngb::vr::FrameContext ending;
     ngb::vr::FrameTiming pending{}, m_currentTiming{};
     std::array<Eye, 2> m_eyes{};
-    Eye m_hud;
+    Eye m_hud, m_panel, m_fade;
+    // Round 8: how the headset shows the newest frame (gpu kPresent*), latched
+    // per retained frame with a hold out of the cinema; the world-locked screen
+    // it's on; and the one fade every layer shares.
+    enum : uint8_t { kWorld = 0, kPanel = 1, kMovie = 2, kCinema = 3 };
+    uint8_t shown = kWorld;
+    bool shown_valid = false, fade_written = false;
+    uint32_t presented_generation = 0, cinema_hold = 0, panel_drawn = 0, cinema_drawn = 0;
+    bool panel_valid = false, cinema_valid = false;
+    ngb::vr::Pose screen_anchor;
+    bool screen_anchor_valid = false;
+    Clock::time_point transition_at{};
+    bool transitioned = false;
+    uint64_t transitions = 0, cuts_seen = 0;
+    float fade_now = 0;            // what the transition fade covers this frame
+    std::vector<Clock::time_point> captures_due;
+    struct Ending { uint8_t shown = kWorld; bool world = false; float fade = 0; bool white = false;
+                    ngb::vr::Pose anchor; bool anchor_valid = false; } ending_scene;
+    const float menu_distance = [] { const char* v = std::getenv("NGB_VR_MENU_DISTANCE"); return v ? std::clamp(float(std::atof(v)), 0.5f, 10.0f) : 2.0f; }();
+    const float cinema_distance = [] { const char* v = std::getenv("NGB_VR_CINEMA_DISTANCE"); return v ? std::clamp(float(std::atof(v)), 1.0f, 20.0f) : 3.0f; }();
+    const float cinema_width = [] { const char* v = std::getenv("NGB_VR_CINEMA_WIDTH"); return v ? std::clamp(float(std::atof(v)), 0.5f, 20.0f) : 3.6f; }();
+    const bool fade_on_transition = [] { const char* v = std::getenv("NGB_VR_FADE_ON_TRANSITION"); return !v || std::strcmp(v, "0") != 0; }();
+    const bool cutscenes_immersive = [] { const char* v = std::getenv("NGB_VR_CUTSCENES"); return v && !std::strcmp(v, "immersive"); }();
+    const bool capture_transitions = std::getenv("NGB_VR_CAPTURE_TRANSITIONS") != nullptr;
+    bool capture_frame = false, ending_capture = false, fade_white = false, ending_panel_valid = false;
+    float fade_alpha = 0;
+    uint64_t panel_draws = 0, cinema_draws = 0;
     // The HUD layer: drawn by the renderer when its retained frame changes,
     // shown from the last released image otherwise.
     ngb::vr::HudQuery hud_query = nullptr;
@@ -451,6 +477,30 @@ public:
             return true;
         }
 
+        bool createLayerSwapchain(Eye& layer, uint32_t width, uint32_t height, bool isStatic, const char* name)
+        {
+            XrSwapchainCreateInfo createInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+            createInfo.createFlags = isStatic ? XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT : 0;
+            createInfo.format = static_cast<int64_t>(m_format);
+            createInfo.sampleCount = 1;
+            createInfo.width = layer.width = width;
+            createInfo.height = layer.height = height;
+            createInfo.faceCount = createInfo.arraySize = createInfo.mipCount = 1;
+            if (!checkXr(m_xr.createSwapchain(m_session, &createInfo, &layer.swapchain), name))
+                return false;
+            uint32_t imageCount = 0;
+            if (!checkXr(m_xr.enumerateSwapchainImages(layer.swapchain, 0, &imageCount, nullptr), name))
+                return false;
+            layer.images.resize(imageCount);
+            for (XrSwapchainImageVulkanKHR &image : layer.images)
+                image.type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR;
+            if (!checkXr(m_xr.enumerateSwapchainImages(layer.swapchain, imageCount, &imageCount,
+                                                       reinterpret_cast<XrSwapchainImageBaseHeader *>(layer.images.data())), name))
+                return false;
+            std::fprintf(stderr, "[xr] %s swapchain=%ux%u images=%u static=%d\n", name, width, height, imageCount, int(isStatic));
+            return true;
+        }
         bool createHudSwapchain()
         {
             XrSwapchainCreateInfo createInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
@@ -528,7 +578,10 @@ public:
             for (uint32_t eye = 0; eye < kEyeCount; ++eye)
                 if (!createEyeSwapchain(eye, viewConfigs[eye]))
                     return false;
-            return createHudSwapchain();
+            // Round 8: the panel (2D screens, menus, movies) and the fade cells.
+            return createHudSwapchain() &&
+                   createLayerSwapchain(m_panel, ngb::vr::kPanelWidth, ngb::vr::kPanelHeight, false, "panel") &&
+                   createLayerSwapchain(m_fade, (ngb::vr::kFadeLevels + 1) * ngb::vr::kFadeCell, 2 * ngb::vr::kFadeCell, true, "fade");
         }
 
         bool beginFrame() override
@@ -584,6 +637,7 @@ public:
             }
             if (recenter_pending && have_head_origin) {
                 recenter_pending = false;
+                screen_anchor_valid = false;   // round 8: the panel and the cinema are placed again
                 const auto offset = ngb::vr::recenteredSpace(local_offset, head_origin, views);
                 XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
                 info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
@@ -609,9 +663,13 @@ public:
             if (end_ready || allow_wait || inflight) return false;
             if (projection) ending = *projection;
             ending_hud = hud_plan;
-            ending_hud_show = projection && hud_now;
+            ending_hud_show = projection && hud_now && shown == kWorld;
             ending_origin = head_origin;
             ending_have_origin = have_head_origin;
+            ending_scene = {shown, hud_plan.world, fade_alpha, fade_white, screen_anchor, screen_anchor_valid};
+            ending_capture = capture_frame;
+            ending_panel_valid = panel_valid;
+            capture_frame = false;
             ending_time = m_currentTiming.predictedDisplayTimeNs;
             end_projection = projection != nullptr;
             end_ready = true;
@@ -621,66 +679,143 @@ public:
 
         bool finishFrame(const ngb::vr::FrameContext *projection, int64_t displayTime)
         {
-            std::array<XrCompositionLayerProjectionView, kEyeCount> views{};
-            XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+            // Round 8. Always one opaque projection first: the eyes, or a black
+            // cell of the fade swapchain at the eyes' own poses round a panel or
+            // the cinema. Then the cinema's own projection, the HUD or the panel,
+            // and last the fade over everything.
+            std::array<XrCompositionLayerProjectionView, kEyeCount> views{}, screenViews{};
+            XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION}, screen{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+            const XrCompositionLayerBaseHeader *layers[8] = {};
+            uint32_t layerCount = 0;
+            const auto& scene = ending_scene;
+            const bool flat = scene.shown == kPanel || scene.shown == kMovie;
+            const bool eyes = scene.shown == kWorld || (flat && scene.world);
+            auto cell = [&](uint32_t level, bool white) {
+                XrRect2Di rect;
+                rect.offset = {int32_t(std::min(level, ngb::vr::kFadeLevels) * ngb::vr::kFadeCell + 2), int32_t((white ? ngb::vr::kFadeCell : 0) + 2)};
+                rect.extent = {int32_t(ngb::vr::kFadeCell - 4), int32_t(ngb::vr::kFadeCell - 4)};
+                return rect;
+            };
+            auto toXr = [](const ngb::vr::View& v, XrCompositionLayerProjectionView& out) {
+                out.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+                out.pose.orientation = {v.pose.orientation[0], v.pose.orientation[1], v.pose.orientation[2], v.pose.orientation[3]};
+                out.pose.position = {v.pose.positionMeters[0], v.pose.positionMeters[1], v.pose.positionMeters[2]};
+                out.fov = {v.fov.angleLeft, v.fov.angleRight, v.fov.angleUp, v.fov.angleDown};
+                out.subImage.imageArrayIndex = 0;
+            };
+            FILE* sidecar = nullptr;
+            if (ending_capture && projection) if (const char* dir = std::getenv("NGB_VR_CAPTURE_DIR")) {
+                char path[1024];
+                std::snprintf(path, sizeof path, "%s/xr-%lld-layers.txt", dir, (long long)displayTime);
+                sidecar = std::fopen(path, "w");
+            }
+            auto note = [&](const char* kind, const char* source, const XrRect2Di& rect, const XrPosef& pose, float w, float h) {
+                if (!sidecar) return;
+                std::fprintf(sidecar, "%s %s rect %d %d %d %d pose %.9g %.9g %.9g %.9g %.9g %.9g %.9g size %.9g %.9g\n", kind, source,
+                    rect.offset.x, rect.offset.y, rect.extent.width, rect.extent.height, pose.orientation.x, pose.orientation.y,
+                    pose.orientation.z, pose.orientation.w, pose.position.x, pose.position.y, pose.position.z, w, h);
+            };
+            auto noteViews = [&](const char* kind, const char* source, const std::array<XrCompositionLayerProjectionView, kEyeCount>& v) {
+                for (uint32_t i = 0; sidecar && i < kEyeCount; ++i)
+                    std::fprintf(sidecar, "%s %s eye %u rect %d %d %d %d pose %.9g %.9g %.9g %.9g %.9g %.9g %.9g fov %.9g %.9g %.9g %.9g\n",
+                        kind, source, i, v[i].subImage.imageRect.offset.x, v[i].subImage.imageRect.offset.y,
+                        v[i].subImage.imageRect.extent.width, v[i].subImage.imageRect.extent.height,
+                        v[i].pose.orientation.x, v[i].pose.orientation.y, v[i].pose.orientation.z, v[i].pose.orientation.w,
+                        v[i].pose.position.x, v[i].pose.position.y, v[i].pose.position.z,
+                        v[i].fov.angleLeft, v[i].fov.angleRight, v[i].fov.angleUp, v[i].fov.angleDown);
+            };
             if (projection)
             {
                 for (uint32_t i = 0; i < kEyeCount; ++i)
                 {
                     XrCompositionLayerProjectionView &view = views[i];
-                    view.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-                    view.pose.orientation = {projection->views.eyes[i].pose.orientation[0],
-                                             projection->views.eyes[i].pose.orientation[1],
-                                             projection->views.eyes[i].pose.orientation[2],
-                                             projection->views.eyes[i].pose.orientation[3]};
-                    view.pose.position = {projection->views.eyes[i].pose.positionMeters[0],
-                                          projection->views.eyes[i].pose.positionMeters[1],
-                                          projection->views.eyes[i].pose.positionMeters[2]};
-                    view.fov = {projection->views.eyes[i].fov.angleLeft, projection->views.eyes[i].fov.angleRight,
-                                projection->views.eyes[i].fov.angleUp, projection->views.eyes[i].fov.angleDown};
-                    view.subImage.swapchain = m_eyes[i].swapchain;
-                    view.subImage.imageRect.offset = {0, 0};
-                    view.subImage.imageRect.extent = {static_cast<int32_t>(m_eyes[i].width),
-                                                      static_cast<int32_t>(m_eyes[i].height)};
-                    view.subImage.imageArrayIndex = 0;
+                    toXr(projection->views.eyes[i], view);
+                    if (eyes) {
+                        view.subImage.swapchain = m_eyes[i].swapchain;
+                        view.subImage.imageRect.offset = {0, 0};
+                        view.subImage.imageRect.extent = {static_cast<int32_t>(m_eyes[i].width),
+                                                          static_cast<int32_t>(m_eyes[i].height)};
+                    } else {
+                        view.subImage.swapchain = m_fade.swapchain;
+                        view.subImage.imageRect = cell(ngb::vr::kFadeLevels, false);
+                    }
                 }
                 layer.space = m_localSpace;
                 layer.viewCount = kEyeCount;
                 layer.views = views.data();
+                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer);
+                if (sidecar) std::fprintf(sidecar, "shown %u world %d fade %.6f white %d transitions %llu cuts %llu\n", unsigned(scene.shown),
+                                          int(scene.world), scene.fade, int(scene.white), (unsigned long long)transitions, (unsigned long long)cuts_seen);
+                noteViews("projection", eyes ? "eyes" : "black", views);
+                if (scene.shown == kCinema && scene.anchor_valid) {
+                    const float height = cinema_width * 9.0f / 16.0f;
+                    bool good = true;
+                    for (uint32_t i = 0; i < kEyeCount; ++i) {
+                        ngb::vr::View v;
+                        good = good && ngb::vr::screenLayerView(scene.anchor, cinema_width, height, projection->views.eyes[i].pose.positionMeters, v);
+                        toXr(v, screenViews[i]);
+                        screenViews[i].subImage.swapchain = m_eyes[i].swapchain;
+                        screenViews[i].subImage.imageRect.offset = {0, 0};
+                        screenViews[i].subImage.imageRect.extent = {static_cast<int32_t>(m_eyes[i].width), static_cast<int32_t>(m_eyes[i].height)};
+                    }
+                    if (good) {
+                        screen.space = m_localSpace;
+                        screen.viewCount = kEyeCount;
+                        screen.views = screenViews.data();
+                        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&screen);
+                        noteViews("projection", "cinema", screenViews);
+                    }
+                }
             }
-            const XrCompositionLayerBaseHeader *layers[3] = {
-                reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer),
-            };
-            uint32_t layerCount = projection ? 1u : 0u;
-            // The HUD and the Bow Crosshair are quads after the projection. Both
-            // use premultiplied alpha from the renderer's black/white solve.
-            std::array<XrCompositionLayerQuad, 2> quads{};
-            auto quad = [&](XrCompositionLayerQuad& q, const ngb::vr::Pose& pose, XrRect2Di rect, float width, float height) {
+            std::array<XrCompositionLayerQuad, 5> quads{};
+            uint32_t quadCount = 0;
+            auto quad = [&](const ngb::vr::Pose& pose, Eye& source, XrRect2Di rect, float width, float height, bool alpha, const char* name) {
+                auto& q = quads[quadCount++];
                 q.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
-                q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                q.layerFlags = alpha ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
                 q.space = m_localSpace;
                 q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-                q.subImage.swapchain = m_hud.swapchain;
+                q.subImage.swapchain = source.swapchain;
                 q.subImage.imageRect = rect;
                 q.pose.orientation = {pose.orientation[0], pose.orientation[1], pose.orientation[2], pose.orientation[3]};
                 q.pose.position = {pose.positionMeters[0], pose.positionMeters[1], pose.positionMeters[2]};
                 q.size = {width, height};
                 layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&q);
+                note("quad", name, rect, q.pose, width, height);
             };
+            // The HUD and the Bow Crosshair are quads after the projection. Both
+            // use premultiplied alpha from the renderer's black/white solve.
             if (projection && ending_hud_show) {
                 ngb::vr::Pose pose;
                 // About 40 degrees wide at hud_scale 1, at the game's own shape.
                 const float width = 2.0f * hud_distance * std::tan(20.0f * 0.01745329252f) * hud_scale;
                 if (ngb::vr::hudQuadPose(projection->views, hud_distance, pose))
-                    quad(quads[0], pose, {{0, 0}, {int32_t(ngb::vr::kHudWidth), int32_t(ngb::vr::kHudHeight)}},
-                         width, width / std::max(ending_hud.aspect, 0.5f));
+                    quad(pose, m_hud, {{0, 0}, {int32_t(ngb::vr::kHudWidth), int32_t(ngb::vr::kHudHeight)}},
+                         width, width / std::max(ending_hud.aspect, 0.5f), true, "hud");
                 if (ending_hud.crosshair && ending_have_origin &&
                     ngb::vr::aimQuadPose(ending_origin, ending_hud.aimRightTan, ending_hud.aimDownTan, hud_distance, pose)) {
                     const float size = 2.0f * hud_distance * ending_hud.crosshairTan;
-                    quad(quads[1], pose, {{0, int32_t(ngb::vr::kHudHeight)}, {int32_t(ngb::vr::kHudCrosshair), int32_t(ngb::vr::kHudCrosshair)}},
-                         size, size);
+                    quad(pose, m_hud, {{0, int32_t(ngb::vr::kHudHeight)}, {int32_t(ngb::vr::kHudCrosshair), int32_t(ngb::vr::kHudCrosshair)}},
+                         size, size, true, "crosshair");
                 }
             }
+            if (projection && flat && scene.anchor_valid && ending_panel_valid) {
+                // A menu over a paused world dims that world, behind the panel.
+                const float distance = scene.shown == kMovie ? cinema_distance : menu_distance;
+                ngb::vr::Pose pose;
+                if (eyes && ngb::vr::hudQuadPose(projection->views, distance + 0.6f, pose))
+                    quad(pose, m_fade, cell(40, false), 6.0f * (distance + 0.6f), 6.0f * (distance + 0.6f), true, "dim");
+                // About 50 degrees wide for menus; the cinema's size for movies.
+                const float width = scene.shown == kMovie ? cinema_width : 2.0f * menu_distance * std::tan(25.0f * 0.01745329252f);
+                quad(scene.anchor, m_panel, {{0, 0}, {int32_t(ngb::vr::kPanelWidth), int32_t(ngb::vr::kPanelHeight)}},
+                     width, width * 9.0f / 16.0f, false, "panel");
+            }
+            if (projection && scene.fade > 0.5f / ngb::vr::kFadeLevels) {
+                ngb::vr::Pose pose;
+                if (ngb::vr::hudQuadPose(projection->views, 1.0f, pose))
+                    quad(pose, m_fade, cell(uint32_t(std::lround(scene.fade * ngb::vr::kFadeLevels)), scene.white), 6.0f, 6.0f, true, "fade");
+            }
+            if (sidecar) std::fclose(sidecar);
             XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
             endInfo.displayTime = displayTime;
             endInfo.environmentBlendMode = m_blendMode;
@@ -890,27 +1025,89 @@ public:
             }
         }
     }
+    // Round 8: one presentation per retained frame, latched here so both eyes,
+    // the HUD and the panel agree. Into the cinema at once; out of it after 8
+    // game frames without the event, so a cut-out frame stays on the screen.
+    void latchScene(const ngb::vr::HudPlan& plan, const ngb::vr::LocatedViews& views) {
+        uint8_t want = plan.present;
+        if (cutscenes_immersive && want == kCinema) want = kWorld;
+        if (plan.generation != presented_generation) {
+            presented_generation = plan.generation;
+            if (plan.cut) ++cuts_seen;
+            if (shown_valid && shown == kCinema && want == kWorld && cinema_hold < 8) { ++cinema_hold; want = kCinema; }
+            else cinema_hold = 0;
+            if (!shown_valid || want != shown) {
+                std::fprintf(stderr, "[xr-scene] shown %u -> %u at generation %u world=%d cut=%d\n",
+                             unsigned(shown), unsigned(want), plan.generation, int(plan.world), int(plan.cut));
+                shown = want;
+                shown_valid = true;
+                transitioned = true;
+                transition_at = Clock::now();
+                ++transitions;
+                panel_valid = cinema_valid = false;
+                screen_anchor_valid = false;
+                if (capture_transitions) {
+                    const auto now = Clock::now();
+                    for (double s : {0.0, 0.3, 0.7}) captures_due.push_back(now + std::chrono::milliseconds(int(s * 1000)));
+                }
+            }
+        }
+        if (shown != kWorld && !screen_anchor_valid) {
+            // World-locked, yaw only, at head height: placed when it opens and on recentre.
+            screen_anchor_valid = ngb::vr::yawAnchor(views, shown == kPanel ? menu_distance : cinema_distance, screen_anchor);
+            if (screen_anchor_valid)
+                std::fprintf(stderr, "[xr-scene] screen placed at (%.3f, %.3f, %.3f) for %u\n", screen_anchor.positionMeters[0],
+                             screen_anchor.positionMeters[1], screen_anchor.positionMeters[2], unsigned(shown));
+        }
+        // Every change between world, panel and cinema goes to black at once,
+        // holds 0.25 s and comes up over 0.35 s.
+        const double t = std::chrono::duration<double>(Clock::now() - transition_at).count();
+        fade_now = !fade_on_transition || !transitioned ? 0.0f : t < 0.25 ? 1.0f : t < 0.6 ? float(1 - (t - 0.25) / 0.35) : 0.0f;
+    }
     bool drawEyes(const ngb::vr::FrameContext& frame) {
         auto rendered = frame;
         const char* capture = std::getenv("NGB_VR_CAPTURE_TRIGGER");
         rendered.diagnosticCapture = capture && std::remove(capture) == 0;
-        const bool diagnostic = rendered.diagnosticCapture && applyDiagnosticPose(rendered.views);
-        rendered.diagnosticIdentity = diagnostic && diagnostic_identity;
-        if (diagnostic) for (unsigned i = 0; i < 2; ++i)
-            ngb::vr::makeEyeMatrices(rendered.views.eyes[i], 1, 0.1f, 1000, rendered.eyes[i]);
-        acquire_ms = wait_ms = render_ms = release_ms = 0;
-        bool ok = render != nullptr;
         // NGB_VR_HUD_OFF_FILE (test only): while it exists the layer is hidden,
         // for a HUD-off comparison of the same world eyes.
         static const char* hud_off = std::getenv("NGB_VR_HUD_OFF_FILE");
         const bool hidden = hud_off && access(hud_off, F_OK) == 0;
-        hud_plan = render && hud_query && hud_visible && !hidden ? hud_query(render_user) : ngb::vr::HudPlan{};
+        const auto plan = render && hud_query ? hud_query(render_user) : ngb::vr::HudPlan{};
+        latchScene(plan, frame.views);
+        if (!captures_due.empty() && captures_due.front() <= Clock::now()) {
+            captures_due.erase(captures_due.begin());
+            rendered.diagnosticCapture = true;
+        }
+        const bool diagnostic = rendered.diagnosticCapture && applyDiagnosticPose(rendered.views);
+        rendered.diagnosticIdentity = diagnostic && diagnostic_identity;
+        if (diagnostic) for (unsigned i = 0; i < 2; ++i)
+            ngb::vr::makeEyeMatrices(rendered.views.eyes[i], 1, 0.1f, 1000, rendered.eyes[i]);
+        rendered.presentation = shown;
+        auto live = frame;
+        live.presentation = shown;
+        capture_frame = rendered.diagnosticCapture;
+        acquire_ms = wait_ms = render_ms = release_ms = 0;
+        bool ok = render != nullptr;
+        hud_plan = shown == kWorld && hud_visible && !hidden ? plan : ngb::vr::HudPlan{};
+        hud_plan.present = plan.present; hud_plan.world = plan.world; hud_plan.fade = plan.fade; hud_plan.fadeWhite = plan.fadeWhite;
+        hud_plan.generation = plan.generation;
         // The HUD is drawn once per retained game frame; the compositor keeps
-        // showing the last released image in between.
+        // showing the last released image in between. So are the panel and the
+        // cinema, whose pictures don't depend on the head.
         const bool hud_draw = m_hud.swapchain && hud_plan.show &&
             (!hud_valid || hud_plan.generation != hud_drawn || rendered.diagnosticCapture);
-        for (uint32_t i = 0; i < (hud_draw ? 3u : 2u) && ok; ++i) {
-            auto& eye = i < 2 ? m_eyes[i] : m_hud;
+        const bool flat = shown == kPanel || shown == kMovie;
+        const bool panel_draw = flat && (!panel_valid || panel_drawn != plan.generation || rendered.diagnosticCapture);
+        const bool eyes_draw = shown == kWorld || (flat && plan.world) ||
+            (shown == kCinema && (!cinema_valid || cinema_drawn != plan.generation || rendered.diagnosticCapture));
+        struct Job { Eye* eye; uint32_t id; };
+        std::vector<Job> jobs;
+        if (!fade_written) jobs.push_back({&m_fade, ngb::vr::kFadeEye});
+        if (panel_draw) jobs.push_back({&m_panel, ngb::vr::kPanelEye});
+        if (hud_draw) jobs.push_back({&m_hud, ngb::vr::kHudEye});
+        if (eyes_draw) { jobs.push_back({&m_eyes[0], 0}); jobs.push_back({&m_eyes[1], 1}); }
+        for (size_t i = 0; i < jobs.size() && ok; ++i) {
+            auto& eye = *jobs[i].eye;
             XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
             auto start = Clock::now();
             nv2a_vk_queue_lock();
@@ -935,44 +1132,39 @@ public:
             eye.waited = true;
             if (eye.acquiredIndex >= eye.images.size()) { ok = false; break; }
         }
-        // Acquire both before recording either. The renderer submits the pair
-        // together, so a failed wait cannot strand half an unsubmitted frame.
-        for (unsigned pass = 0; pass < (diagnostic ? 2u : 1u) && ok; ++pass) {
+        // Acquire everything before recording any of it. The renderer submits
+        // the frame's targets together with the last one, so a failed wait
+        // cannot strand half an unsubmitted frame.
+        for (unsigned pass = 0; pass < (diagnostic && eyes_draw ? 2u : 1u) && ok; ++pass) {
             // Synthetic captures use the real acquired images, but never leave
             // them for the compositor. Restore live views before image release.
-            const auto& drawing = pass == 0 ? rendered : frame;
-            if (pass == 0 && m_hud.waited) {
-                // Recorded before the eyes, in the same submission as them.
-                ngb::vr::EyeTarget target{m_hud.images[m_hud.acquiredIndex].image, m_format,
-                                          ngb::vr::kHudWidth, ngb::vr::kHudHeight, ngb::vr::kHudEye};
-                auto start = Clock::now();
-                if (!render(render_user, drawing, target)) {
-                    std::fprintf(stderr, "[xr] HUD rendering failed; preserving acquired images until process exit\n");
-                    std::fflush(nullptr);
-                    std::_Exit(1);
-                }
-                render_ms += std::chrono::duration<double,std::milli>(Clock::now() - start).count();
-                hud_valid = true;
-                hud_drawn = hud_plan.generation;
-                ++hud_draws;
-            }
-            for (uint32_t i = 0; i < 2 && ok; ++i) {
-                auto& eye = m_eyes[i];
-                ngb::vr::EyeTarget target{eye.images[eye.acquiredIndex].image, m_format, eye.width, eye.height, i};
+            const auto& drawing = pass == 0 ? rendered : live;
+            size_t first = 0;
+            if (pass == 1) while (first < jobs.size() && jobs[first].id >= 2) ++first;
+            for (size_t i = first; i < jobs.size() && ok; ++i) {
+                auto& eye = *jobs[i].eye;
+                ngb::vr::EyeTarget target{eye.images[eye.acquiredIndex].image, m_format, eye.width, eye.height, jobs[i].id};
+                if (jobs[i].id == ngb::vr::kHudEye) { target.width = ngb::vr::kHudWidth; target.height = ngb::vr::kHudHeight; }
+                target.last = i + 1 == jobs.size();
                 auto start = Clock::now();
                 ok = render(render_user, drawing, target);
                 if (!ok) {
-                    std::fprintf(stderr, "[xr] eye rendering failed; preserving acquired images until process exit\n");
+                    std::fprintf(stderr, "[xr] target %u rendering failed; preserving acquired images until process exit\n", jobs[i].id);
                     std::fflush(nullptr);
                     std::_Exit(1);
                 }
                 render_ms += std::chrono::duration<double,std::milli>(Clock::now() - start).count();
+                if (pass) continue;
+                if (jobs[i].id == ngb::vr::kHudEye) { hud_valid = true; hud_drawn = hud_plan.generation; ++hud_draws; }
+                if (jobs[i].id == ngb::vr::kPanelEye) { panel_valid = true; panel_drawn = plan.generation; ++panel_draws; }
+                if (jobs[i].id == ngb::vr::kFadeEye) fade_written = true;
+                if (jobs[i].id == 1 && shown == kCinema) { cinema_valid = true; cinema_drawn = plan.generation; ++cinema_draws; }
             }
         }
-        // Both eye images have been submitted on the bound queue. OpenXR's
-        // Vulkan binding accepts pending GPU execution at release; our resources
-        // stay leased until their submission slot's fence completes.
-        for (auto* eye_ptr : {&m_eyes[0], &m_eyes[1], &m_hud}) if (eye_ptr->waited) {
+        // Everything was submitted on the bound queue. OpenXR's Vulkan binding
+        // accepts pending GPU execution at release; our resources stay leased
+        // until their submission slot's fence completes.
+        for (auto* eye_ptr : {&m_fade, &m_panel, &m_hud, &m_eyes[0], &m_eyes[1]}) if (eye_ptr->waited) {
             auto& eye = *eye_ptr;
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             auto start = Clock::now();
@@ -984,6 +1176,11 @@ public:
             if (XR_SUCCEEDED(released)) eye.acquired = eye.waited = false;
         }
         hud_now = hud_plan.show && hud_valid;
+        // One fade for every layer: the transition's black and the game's own
+        // full-screen fade over its world (not drawn in the eyes).
+        const float game = shown == kWorld || shown == kCinema ? std::clamp(plan.fade, 0.0f, 1.0f) : 0.0f;
+        fade_alpha = 1.0f - (1.0f - fade_now) * (1.0f - game);
+        fade_white = fade_now <= 0 && plan.fadeWhite;
         if (!ok) stop_requested = true;
         return ok;
     }
@@ -1104,6 +1301,9 @@ public:
                     begin_ms, acquire_ms, wait_ms, render_ms, release_ms);
                 std::fprintf(stderr, "[xr] hud shown=%d redraws=%llu generation=%u crosshair=%u aspect=%.4f\n",
                     int(hud_now), (unsigned long long)hud_draws, hud_plan.generation, unsigned(hud_plan.crosshair), hud_plan.aspect);
+                std::fprintf(stderr, "[xr] scene shown=%u world=%d transitions=%llu cuts=%llu panel_redraws=%llu cinema_redraws=%llu fade=%.3f\n",
+                    unsigned(shown), int(hud_plan.world), (unsigned long long)transitions, (unsigned long long)cuts_seen,
+                    (unsigned long long)panel_draws, (unsigned long long)cinema_draws, fade_alpha);
             }
             if (result.status == ngb::vr::FrameStatus::BeginFailed || result.status == ngb::vr::FrameStatus::EndFailed) {
                 failed = true;
@@ -1144,6 +1344,8 @@ public:
         }
         for (auto& eye : m_eyes) if (eye.swapchain) m_xr.destroySwapchain(eye.swapchain);
         if (m_hud.swapchain) m_xr.destroySwapchain(m_hud.swapchain);
+        if (m_panel.swapchain) m_xr.destroySwapchain(m_panel.swapchain);
+        if (m_fade.swapchain) m_xr.destroySwapchain(m_fade.swapchain);
         ngb::vr::suspendInput();
         if (m_localSpace) m_xr.destroySpace(m_localSpace);
         if (m_session && !checkXr(m_xr.destroySession(m_session), "xrDestroySession")) teardownFailed();
