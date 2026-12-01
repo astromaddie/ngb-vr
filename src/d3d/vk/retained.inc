@@ -22,8 +22,12 @@ struct VulkanBackend::RetainedDraw {
     // Round 7: a pretransformed draw's screen box, and which layer owns it.
     std::array<float,4> box{};   // x0, x1, y0, y1 in guest pixels
     bool has_box = false, stretched = false;
-    uint8_t layer = 0;           // kLayerWorld, kLayerHud, kLayerScreenEffect, kLayerVeil
+    uint8_t layer = 0;           // kLayerWorld, kLayerHud, kLayerScreenEffect, kLayerVeil, kLayerFade
     const char* layer_reason = "";
+    // Round 8: a full-screen draw's blending, and its colour when every vertex has
+    // the same one and nothing else colours it (untextured source-over).
+    bool blended = false, uniform = false;
+    uint32_t argb = 0;
     VkPipeline pipeline = VK_NULL_HANDLE;
     PipeKey pipeline_key{};
     struct Binding {
@@ -62,7 +66,7 @@ struct VulkanBackend::RetainedDraw {
     }
 };
 
-enum : uint8_t { kLayerWorld = 0, kLayerHud = 1, kLayerScreenEffect = 2, kLayerVeil = 3 };
+enum : uint8_t { kLayerWorld = 0, kLayerHud = 1, kLayerScreenEffect = 2, kLayerVeil = 3, kLayerFade = 4 };
 
 struct VulkanBackend::Retained : RetainedFrame {
     RetainedHistory baseline;
@@ -82,6 +86,7 @@ struct VulkanBackend::Retained : RetainedFrame {
     double query_pixels = 0;
     int glow = 0;
     GlowFootprintValues footprint;
+    bool covered = false;        // an opaque full-screen picture after the last world draw
 };
 
 void VulkanBackend::RetainExtra(const State& s, uint32_t prim, uint32_t count,
@@ -315,6 +320,12 @@ std::unique_ptr<RetainedFrame> VulkanBackend::RetainBegin() {
 // whole 2D screen goes to the layer, its fades included.
 void VulkanBackend::ClassifyHud(Retained& frame) {
     ptrdiff_t last_world = -1;
+    int fade_colour = -1;          // 0 black, 1 white
+    float fade_clear = 1;          // what the shared fades leave of the picture
+    auto fadeColour = [](uint32_t argb) {
+        const int r = int(argb >> 16 & 255), g = int(argb >> 8 & 255), b = int(argb & 255);
+        return std::max({r, g, b}) <= 8 ? 0 : std::min({r, g, b}) >= 247 ? 1 : -1;
+    };
     for (size_t i = 0; i < frame.draws.size(); ++i) {
         const auto& draw = frame.draws[i];
         if (!draw.extra && draw.primary && (draw.fixed_camera || draw.program_camera) && frame.has_camera &&
@@ -338,6 +349,18 @@ void VulkanBackend::ClassifyHud(Retained& frame) {
         };
         if (reads) set(draw.full_screen ? kLayerVeil : kLayerScreenEffect, draw.full_screen ? "full-eye-veil" : "reads-a-target");
         else if (!frame.has_camera) set(kLayerHud, "2d-screen-no-world");   // its fades and veils too: one flat screen
+        else if (draw.full_screen && draw.untextured && draw.uniform && draw.blended && ptrdiff_t(i) > last_world &&
+                 (fade_colour < 0 || fade_colour == fadeColour(draw.argb)) && fadeColour(draw.argb) >= 0) {
+            // Round 8: the game's own fade over the world. One fade for every
+            // layer: it leaves the eyes and darkens eyes, HUD and panels together.
+            set(kLayerFade, "shared-fade");
+            fade_colour = fadeColour(draw.argb);
+            fade_clear *= 1.0f - float(draw.argb >> 24) / 255.0f;
+        }
+        else if (draw.full_screen && !draw.blended && ptrdiff_t(i) > last_world) {
+            set(kLayerHud, "covers-the-world");   // a chapter card or an item's screen: the frame is a 2D screen
+            frame.covered = true;
+        }
         else if (draw.full_screen) set(kLayerVeil, "full-eye-veil");
         else if (draw.has_box && draw.box[1]-draw.box[0] >= w*0.85f && draw.box[3]-draw.box[2] >= h*0.75f)
             set(kLayerScreenEffect, "covers-the-screen");
@@ -351,6 +374,8 @@ void VulkanBackend::ClassifyHud(Retained& frame) {
         }
     }
     hud_prev_boxes_ = std::move(boxes);
+    frame.fade_alpha = 1.0f - fade_clear;
+    frame.fade_white = fade_colour == 1;
     frame.hud_generation = ++hud_generation_;
     frame.hud_aspect = stretched ? 16.0f / 9.0f : 4.0f / 3.0f;
     // Bow Crosshair (#228): the port's dot where arrows land, 1.2% of the height
@@ -397,6 +422,39 @@ void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
     for (const auto& draw : frame.draws)
         frame.camera_hash = Hash(&draw.native, sizeof draw.native, frame.camera_hash);
     ClassifyHud(frame);
+    // Round 8: how the headset presents this frame, from the producer's own
+    // state as the frame was drawn (QuickPeek) and what the frame holds.
+    frame.producer = qk_.vr_scene;
+    frame.camera_record = qk_.vr_camera;
+    frame.world = frame.has_camera && !frame.covered;
+    if (frame.producer & kVrSceneMovie) frame.present_as = kPresentMovie;
+    else if ((frame.producer & kVrSceneMenu) || (pk_.screen & 1)) frame.present_as = kPresentPanel;
+    else if (!frame.world) frame.present_as = kPresentPanel;
+    else if ((frame.producer & kVrSceneEvent) && !(frame.producer & kVrScenePlay)) frame.present_as = kPresentCinema;
+    else frame.present_as = kPresentWorld;
+    {
+        // A camera cut: the main camera jumps or turns more than a 60 Hz step
+        // allows, or the frame changes how it's presented. Nothing in the eye
+        // context carries history across frames; the mark is for the log and
+        // for any later interpolation, which must never blend across it.
+        bool cut = !frame.world || !seal_world_ || frame.present_as != seal_present_;
+        if (!cut) {
+            const auto& a = frame.camera.view; const auto& b = seal_camera_.view;
+            float turn = 0, move = 0;
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) turn = std::max(turn, std::abs(a[r*4+c] - b[r*4+c]));
+            for (int c = 0; c < 3; ++c) move = std::max(move, std::abs(a[12+c] - b[12+c]));
+            cut = turn > 0.35f || move > 1.5f;
+        }
+        frame.cut = cut;
+        if (cut && frame.world) ++seal_cuts_;
+        seal_world_ = frame.world; seal_present_ = frame.present_as; seal_camera_ = frame.camera;
+        static uint8_t told = 255;
+        if (ngb_vr_enabled() && (frame.present_as != told || frame.present % 120 == 0))
+            std::fprintf(stderr, "[xr-scene] frame=%u present=%u producer=%x camera_record=%d world=%d covered=%d menu_peek=%u cuts=%llu fade=%.3f/%u\n",
+                frame.present, frame.present_as, frame.producer, frame.camera_record, int(frame.world), int(frame.covered),
+                unsigned(pk_.screen), (unsigned long long)seal_cuts_, frame.fade_alpha, unsigned(frame.fade_white));
+        told = frame.present_as;
+    }
     // Dependence follows actual resolved inputs, including copies. Light-space
     // shadow and data producers don't become eye-dependent just because a world
     // draw samples them; only the consumer inherits a scene input's camera.
@@ -423,7 +481,10 @@ void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
             frame.present, frame.has_camera, cameras.size(), (unsigned long long)most,
             frame.camera.projection[0], frame.camera.projection[5], frame.camera.projection[10], frame.camera.projection[14]);
     const char* freeze = std::getenv("NGB_VR_FREEZE_FILE");
-    if (frame.check || (freeze && access(freeze, F_OK) == 0)) {
+    static const bool keep_reference = std::getenv("NGB_VR_CAPTURE_DIR") != nullptr;
+    // A panel shows the game's own picture, exactly as the flat game does.
+    if (frame.check || (freeze && access(freeze, F_OK) == 0) || keep_reference ||
+        frame.present_as == kPresentPanel || frame.present_as == kPresentMovie) {
         auto* target = EnsureTarget(front, false);
         if (target) CopyRetainedImage(frame.reference, target->img);
     }
@@ -487,7 +548,7 @@ void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
     if (!eye_frame_ || !xr_pair_open_) eye_gpu_before_ = gpu_ns_;
     if (eye_frame_) xr_pair_open_ = true;
     eye_camera_cached_ = false;
-    if (eye_frame_ && eye_target_->eye != 1) {
+    if (eye_frame_) {
         auto& pins = eye_pins_[slot_];
         auto pin = [&](const Image& image) { if (image.lifetime) pins.push_back(image.lifetime); };
         for (const auto& draw : frame.draws) for (const auto& binding : draw.textures) pin(binding.image);
@@ -539,7 +600,7 @@ void VulkanBackend::RetainReplayEnd() {
     if (camera_hash != frame.camera_hash) ngb_renderer_fatal("Replay changed its retained native camera snapshot.");
     EndRendering();
     RetireRetainedHistory(*this);
-    if (!eye_frame_ || eye_target_->eye == 1) EndFrame();
+    if (!eye_frame_ || eye_target_->last) EndFrame();
     // The frame's logical clock is immutable; retirement uses the eye context's
     // own completed submissions. Flat ownership checks drain synchronously.
     if (!eye_frame_) Submit();
@@ -550,7 +611,7 @@ void VulkanBackend::RetainReplayEnd() {
             DestroyImage(retired.img);
         }
         graveyard_.clear();
-    } else if (eye_target_->eye == 1) {
+    } else if (eye_target_->last) {
         // Both eyes were submitted together. EndFrame waited the slot which is
         // about to be reused, so only that slot's immutable input leases end.
         eye_pins_[slot_].clear();
@@ -718,6 +779,8 @@ void VulkanBackend::RetainedPresent(const Surface& front) {
         auto* target = EnsureTarget(front, false);
         if (!target) ngb_renderer_fatal("The retained eye has no front target.");
         if (hud_pass_ >= 0) HudPresent(*target);
+        else if (eye_target_->eye == ngb::vr::kPanelEye) PanelPresent();
+        else if (eye_target_->eye == ngb::vr::kFadeEye) FadePresent();
         else EyePresent(*target);
     }
     if (!frame.check) return;

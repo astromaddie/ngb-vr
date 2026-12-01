@@ -15,6 +15,11 @@
 int ngb_pc_setting(int which);   /* src/ingame_menu.c: 24 the HUD shown */
 /* This frame's run of it found play (src/pc_menu.c: such a frame is never a 2D screen; cleared at the frame's end) */
 volatile int ngb_hud_in_play;
+#ifdef NGB_VR
+/* VR round 8: the HUD routine's own test for play, read when the frame is handed to the renderer. The event
+ * runner also runs through ordinary play, so play is what keeps a frame off the cinema. */
+int ngb_vr_in_play(void) { return MEM32(0xD6AF00) == 1 && MEM8(0xDB5A63) >= 0x28; }
+#endif
 
 void sub_001FA210(void)
 {

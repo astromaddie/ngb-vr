@@ -736,6 +736,11 @@ private:
             plan.aimRightTan = frame.aim_right_tan;
             plan.aimDownTan = frame.aim_down_tan;
             plan.crosshairTan = frame.crosshair_tan;
+            plan.present = frame.present_as;
+            plan.world = frame.world;
+            plan.cut = frame.cut;
+            plan.fade = frame.fade_alpha;
+            plan.fadeWhite = frame.fade_white != 0;
             return plan;
         } : nullptr);
     }

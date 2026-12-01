@@ -278,6 +278,10 @@ if(NGB_VR)
         list(REMOVE_ITEM RECOMP_GEN_SOURCES "${original}")
         list(APPEND RECOMP_GEN_SOURCES "${observed}")
     endforeach()
+    # Round 8: the event runner and the camera copy tell the headset what's on screen.
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/cutscene_skip.c ${CMAKE_CURRENT_SOURCE_DIR}/src/pc_menu.c
+                 ${CMAKE_CURRENT_SOURCE_DIR}/src/hud.c
+                 APPEND PROPERTY COMPILE_DEFINITIONS NGB_VR)
 endif()
 
 add_library(ngb_gen OBJECT ${RECOMP_GEN_SOURCES}

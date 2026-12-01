@@ -488,6 +488,13 @@ extern "C" int nv2a_dirty_stamp(const void* host, size_t len, uint64_t* stamp); 
 extern "C" float ngb_hud_shape(void);   // src/pc_menu.c: the menus' and HUD's narrowing
 extern "C" double ngb_aspect_21_9(void);   // src/pc_menu.c: the screen's shape with "21:9" (2:1 to 12:5)
 extern "C" int ngb_2d_stretched(void);
+#ifdef NGB_VR
+extern "C" int ngb_movie_active(void);        // src/pc_menu.c: a Sofdec movie preparing or playing
+extern "C" int ngb_vr_menu_active(void);      // src/ingame_menu.c: a native, host or quick menu owns input
+extern "C" int ngb_vr_event_running(void);    // src/cutscene_skip.c: the event runner owns the frame
+extern "C" int ngb_vr_in_play(void);          // src/hud.c: the HUD routine's test for play
+extern "C" volatile int ngb_vr_camera_record; // src/pc_menu.c camera_to_view
+#endif
 static bool hud_picture(float x0, float x1, float y0, float y1, float w, float h);   // (below, HudPlace)
 extern "C" [[noreturn]] void ngb_renderer_fatal(const char* detail);  // src/ingame_menu.c  // src/pc_menu.c: the game in its widescreen mode, its 2D as drawn
 extern "C" int ngb_2d_screen_flags(void);   // src/pc_menu.c: ngb_2d_screen_frame's parts, for gpu::Peek
@@ -885,6 +892,13 @@ private:
     bool hud_crosshair_dirty_ = false;
     void HudPresent(Target&);
     void ClassifyHud(Retained&);
+    // Round 8: the panel and the fade cells; the scene latch's previous frame.
+    void PanelPresent();
+    void FadePresent();
+    bool seal_world_ = false;
+    uint8_t seal_present_ = 0;
+    ngb::vr::NativeCamera seal_camera_;
+    uint64_t seal_cuts_ = 0;
     std::unordered_map<uint32_t, uint32_t> retained_query_expected_;
     RetainedHistory canonical_history_;
     RetainedSubmission other_submission_;
@@ -3730,6 +3744,12 @@ void VulkanBackend::CapturePeek(const State& s, Peek& p) {
 
 void VulkanBackend::CaptureQuick(QuickPeek& q) {
     peek_frames_++;
+#ifdef NGB_VR
+    // Round 8: the producer's own scene state, latched with this frame's draws.
+    q.vr_scene = uint8_t((ngb_movie_active() ? kVrSceneMovie : 0) | (ngb_vr_menu_active() ? kVrSceneMenu : 0) |
+                         (ngb_vr_event_running() ? kVrSceneEvent : 0) | (ngb_vr_in_play() ? kVrScenePlay : 0));
+    q.vr_camera = int8_t(ngb_vr_camera_record);
+#endif
     q.fps = nv2a_present_show_fps();
     q.fps_px.clear();
     if (q.fps) {

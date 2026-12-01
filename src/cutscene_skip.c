@@ -18,6 +18,14 @@ int ngb_pc_setting(int which);   /* src/ingame_menu.c: 34 Skip Any Cutscene */
 void ngb_responsive_event_start(void);   /* src/responsive.c */
 void ngb_responsive_paused(void);
 int ngb_responsive_cutscene(void);
+#ifdef NGB_VR
+/* VR round 8: this runner loops here while it runs, through cutscenes and through stretches of ordinary play
+ * (Chapter 1's opening walk stays inside it). With the HUD's play test off (src/hud.c) it marks a cutscene for
+ * the headset's cinema. Read by the renderer's frame capture on the title's thread. */
+static volatile int s_vr_event;
+int ngb_vr_event_running(void) { return s_vr_event; }
+volatile int ngb_vr_camera_record = -1;   /* src/pc_menu.c camera_to_view: the record the view came from */
+#endif
 
 /**
  * sub_001DBEE0
@@ -35,6 +43,9 @@ void sub_001DBEE0(void)
     int32_t _fas = 0, _fbs = 0;
     (void)_fa; (void)_fb; (void)_fas; (void)_fbs;
     int kept = 0;
+#ifdef NGB_VR
+    s_vr_event = 1;
+#endif
 
 loc_001DBEE0: ;
     PUSH32(esp, ebp);
@@ -369,6 +380,9 @@ loc_001DC0FB: ;
     }
 
 loc_001DC116: ;
+#ifdef NGB_VR
+    s_vr_event = 0;
+#endif
     POP32(esp, edi);
     POP32(esp, esi);
     POP32(esp, ebp);

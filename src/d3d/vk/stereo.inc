@@ -11,6 +11,8 @@ void VulkanBackend::CaptureEyeDraw(const State& s, Target* rt, Target* ds) {
         std::abs(s.transforms[3][11]) > 0.5f && std::abs(s.transforms[3][15]) < 0.001f;
     draw.untextured = std::all_of(s.textures.begin(), s.textures.end(), [](auto t) { return t == 0; });
     draw.stretched = pk_.stretched != 0;
+    draw.blended = SimpleState(s, kMBlendEnable) != 0;
+    if (draw.blended && (SimpleState(s, kMSrcBlend) != 0x302 || SimpleState(s, kMDestBlend) != 0x303)) draw.uniform = false;
     if (asm_.pretransformed && !draw.programmable && asm_.vertex_count) {
         const auto& e = asm_.elements[0];
         if ((asm_.regs & 1) && e.format == 2 && e.buffer < asm_.buffer_count) {
@@ -72,6 +74,21 @@ void VulkanBackend::CaptureEyeDraw(const State& s, Target* rt, Target* ds) {
                     for (int axis=0;axis<2;++axis) { lo[axis]=std::min(lo[axis],xy[axis]); hi[axis]=std::max(hi[axis],xy[axis]); }
                 }
                 draw.full_screen = lo[0] <= 0.5f && lo[1] <= 0.5f && hi[0] >= draw.width-2.f && hi[1] >= draw.height-2.f;
+                // Round 8: an untextured source-over layer of one colour can
+                // become the shared fade (ClassifyHud).
+                const auto& d = asm_.elements[3];
+                if (draw.full_screen && draw.untextured && ((asm_.regs >> 3) & 1) && d.buffer < asm_.buffer_count &&
+                    (!draw.blended || (SimpleState(s, kMSrcBlend) == 0x302 && SimpleState(s, kMDestBlend) == 0x303))) {
+                    const auto& db = asm_.buffers[d.buffer];
+                    if (db.src && db.stride && size_t(d.offset) + size_t(asm_.vertex_count-1)*db.stride + 4 <= db.bytes) {
+                        draw.uniform = true;
+                        std::memcpy(&draw.argb, db.src + d.offset, 4);
+                        for (uint32_t i=1;i<asm_.vertex_count;++i) {
+                            uint32_t v; std::memcpy(&v, db.src + size_t(i)*db.stride + d.offset, 4);
+                            draw.uniform &= v == draw.argb;
+                        }
+                    }
+                }
             }
         }
     }
@@ -92,6 +109,20 @@ void VulkanBackend::LogEyeDraw(const RetainedDraw& draw, const char* treatment, 
 }
 
 bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
+    // Round 8. The panel and fade passes only take the frame's present.
+    if (eye_target_->eye >= ngb::vr::kPanelEye) return false;
+    if (draw.layer == kLayerFade) { LogEyeDraw(draw, "shared-fade", draw.layer_reason); return false; }
+    const bool cinema = eye_frame_->presentation == kPresentCinema && hud_pass_ < 0;
+    if (cinema && draw.layer == kLayerHud && !eye_frame_->diagnosticIdentity) {
+        // The cutscene's 2D (bars, subtitles) on the cinema screen, as the game laid it out.
+        ++eye_hud_;
+        if (pk_.stretched) pk_.hud_shape = 0.75f;
+        LogEyeDraw(draw, "cinema-2d", draw.layer_reason);
+        return true;
+    }
+    // A 2D screen over no world: the eyes stay black round the panel.
+    if (hud_pass_ < 0 && !retained_replay_->world && (eye_frame_->presentation == kPresentPanel ||
+        eye_frame_->presentation == kPresentMovie) && !eye_frame_->diagnosticIdentity) return false;
     if (hud_pass_ >= 0) {
         // The HUD layer draws only its own pieces, in the game's order, at the
         // console's 16:9 layout: no flat-screen re-layout for the window's shape.
@@ -172,6 +203,7 @@ bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
         const char* value = std::getenv("NGB_VR_WORLD_SCALE");
         return value ? std::clamp(float(std::atof(value)), 0.01f, 10000.0f) : 1.0f;
     }();
+    if (draw.extra && cinema) return false;   // the cinema is the game's own view; its culling is complete
     if (draw.extra) {
         bool admitted=false, parent=false;
         for (const auto& view:eye_frame_->views.eyes) {
@@ -185,7 +217,20 @@ bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
     }
     if (!eye_camera_cached_ || draw.native.view != last_native_camera_.view ||
         draw.native.projection != last_native_camera_.projection) {
-        if (!ngb::vr::makeNativeEye(draw.native, eye_origin_, eye_frame_->views.eyes[eye_target_->eye], scale, draw_eye_camera_))
+        if (cinema) {
+            // Round 8: the stereo cinema. Each eye is the game's camera 32 mm to
+            // its side, converged at the screen's 3 m; the layer places it.
+            static const float separation = [] {
+                const char* v = std::getenv("NGB_VR_CINEMA_SEPARATION");
+                return v ? std::clamp(float(std::atof(v)), 0.0f, 0.2f) : 0.064f;
+            }();
+            static const float distance = [] {
+                const char* v = std::getenv("NGB_VR_CINEMA_DISTANCE");
+                return v ? std::clamp(float(std::atof(v)), 1.0f, 20.0f) : 3.0f;
+            }();
+            if (!ngb::vr::makeCinemaEye(draw.native, eye_target_->eye, 0.5f * separation * scale, distance * scale, draw_eye_camera_))
+                ngb_renderer_fatal("The native camera could not produce a cinema eye.");
+        } else if (!ngb::vr::makeNativeEye(draw.native, eye_origin_, eye_frame_->views.eyes[eye_target_->eye], scale, draw_eye_camera_))
             ngb_renderer_fatal("The native camera could not produce a finite eye view.");
         last_native_camera_ = draw.native;
         eye_camera_cached_ = true;
@@ -483,4 +528,66 @@ void VulkanBackend::HudPresent(Target& front) {
     dump(hud_out_, "hud", true);
     std::fprintf(stderr, "[xr-hud] captured layer retained=%u time=%lld draws=%u\n",
                  retained_replay_->present, time, eye_hud_);
+}
+
+// Round 8: the panel. The game's own picture of this frame (kept at seal), as
+// the flat game shows it, menus, blur and fades included, on a world-locked quad.
+void VulkanBackend::PanelPresent() {
+    EndRendering();
+    Begin();
+    auto& reference = retained_replay_->reference;
+    if (!reference.image) ngb_renderer_fatal("A panel frame kept no picture.");
+    Image output = TransferToSwapchain(reference, *eye_target_);
+    if (!eye_frame_->diagnosticCapture) return;
+    const char* directory = std::getenv("NGB_VR_CAPTURE_DIR");
+    if (!directory) return;
+    auto bytes = ReadRetainedImage(output, VK_IMAGE_ASPECT_COLOR_BIT);
+    const bool rgba = eye_target_->format == VK_FORMAT_R8G8B8A8_SRGB || eye_target_->format == VK_FORMAT_R8G8B8A8_UNORM;
+    char path[1024];
+    std::snprintf(path, sizeof path, "%s/xr-%lld-panel.ppm", directory, (long long)eye_frame_->timing.predictedDisplayTimeNs);
+    if (FILE* file = std::fopen(path, "wb")) {
+        std::fprintf(file, "P6\n%u %u\n255\n", eye_target_->width, eye_target_->height);
+        for (size_t i = 0; i + 3 < bytes.size(); i += 4) {
+            uint8_t rgb[] = {bytes[i + (rgba ? 0 : 2)], bytes[i + 1], bytes[i + (rgba ? 2 : 0)]};
+            std::fwrite(rgb, 1, 3, file);
+        }
+        std::fclose(file);
+    }
+    std::fprintf(stderr, "[xr-panel] captured retained=%u present=%u path=%s\n", retained_replay_->present,
+                 unsigned(retained_replay_->present_as), path);
+}
+
+// The fade cells, written once into a static swapchain: row 0 black, row 1
+// white, cell k covering k/64, premultiplied. Every fade and the black round
+// the panel and the cinema are one of these cells on a layer.
+void VulkanBackend::FadePresent() {
+    EndRendering();
+    Begin();
+    const auto& target = *eye_target_;
+    std::vector<uint8_t> bytes(size_t(target.width) * target.height * 4);
+    auto enc = [](float l) { return l <= 0.0031308f ? l * 12.92f : 1.055f * std::pow(l, 1 / 2.4f) - 0.055f; };
+    for (uint32_t y = 0; y < target.height; ++y) for (uint32_t x = 0; x < target.width; ++x) {
+        const float a = std::min(1.0f, float(x / ngb::vr::kFadeCell) / float(ngb::vr::kFadeLevels));
+        const bool white = y >= ngb::vr::kFadeCell;
+        const uint8_t c = white ? uint8_t(std::lround(enc(a) * 255)) : 0;
+        uint8_t* p = &bytes[(size_t(y) * target.width + x) * 4];
+        p[0] = p[1] = p[2] = c;
+        p[3] = uint8_t(std::lround(a * 255));
+    }
+    const VkDeviceSize at = Upload(bytes.data(), bytes.size(), 16);
+    Image output;
+    output.image = target.image;
+    output.format = target.format;
+    output.w = target.width;
+    output.h = target.height;
+    output.layers = output.levels = 1;
+    if (!eye_images_seen_.insert(target.image).second) output.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    Barrier(output, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy copy{};
+    copy.bufferOffset = at;
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {target.width, target.height, 1};
+    d_.vkCmdCopyBufferToImage(cmd_, ring_, output.image, output.layout, 1, &copy);
+    Barrier(output, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    std::fprintf(stderr, "[xr] fade cells written %ux%u\n", target.width, target.height);
 }

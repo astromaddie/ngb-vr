@@ -53,6 +53,9 @@ namespace ngb::vr
         std::array<EyeMatrices, 2> eyes{};
         bool diagnosticIdentity = false;
         bool diagnosticCapture = false;
+        // Round 8: how the host shows this frame (0 world, 1 panel, 2 movie,
+        // 3 cinema). The renderer draws the cinema's eyes from it.
+        uint8_t presentation = 0;
     };
 
     struct NativeCamera {
@@ -74,6 +77,19 @@ namespace ngb::vr
     // The game's aim ray: the native camera's forward (the head origin) turned by
     // the landing offset, given as tangents right and down of the centre.
     bool aimQuadPose(const Pose &origin, float rightTan, float downTan, float distanceMeters, Pose &out) noexcept;
+
+    // Round 8. A world-locked screen: yaw only, at head height, placed when it
+    // opens and on recentre. Its +Z faces back at the viewer.
+    bool yawAnchor(const LocatedViews &views, float distanceMeters, Pose &out) noexcept;
+    // One eye's projection view of a flat screen (the cinema): the screen's
+    // orientation at the eye's own position, and the screen's corners as its FOV.
+    bool screenLayerView(const Pose &screen, float widthMeters, float heightMeters,
+                         const std::array<float,3> &eye, View &out) noexcept;
+    // One eye of the stereo cinema: the game's own camera and projection moved
+    // half the separation along its right axis (eye 0 left), with the picture
+    // shifted so whatever is the convergence distance away sits on the screen.
+    bool makeCinemaEye(const NativeCamera &native, uint32_t eye, float halfSeparationUnits,
+                       float convergenceUnits, NativeCamera &out) noexcept;
 
     class XrInterface
     {
