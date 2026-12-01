@@ -198,6 +198,14 @@ Chapter 1 puts 7 draws on the layer and the dojo fight 71, with none left unclas
 
 The host checks passed 3/3. With `NGB_VR=OFF` all 205 flat compile commands match `197952e`, and the preprocessed `backend.cpp`, `threaded.cpp`, `hle.cpp`, `shaders.cpp` and `texture.cpp` are byte-identical.
 
+### Round 8: Menus, Movies and Cutscenes, 2026-12-02
+
+The VR title now shows everything from boot. Menus, title screens, chapter text and loading screens show the game's own picture on a world-locked panel 2 m out, about 50 degrees wide. Movies use the same panel at the cinema's size, 3 m out and 3.6 m wide. In-engine cutscenes play on a stereo cinema of that size, the game's own camera 32 mm either side of centre. Play stays in the world with the HUD on its layer. Every switch fades through black, and the game's own fades over play now darken the eyes, the HUD and any panel together through one fade quad.
+
+Across two boot-to-Chapter-1 runs the panel held 71.98 eye fps and movies 71.99 with no missed frames at about 0.24 ms GPU, and the cutscene cinema cost 7.17 ms for both eyes once per game frame. Play held 72 fps apart from the load into Chapter 1. Pause and the Quick Menu weren't reached by the scripted input. `NGB_VR_CUTSCENES=immersive`, `NGB_VR_MENU_DISTANCE`, `NGB_VR_CINEMA_DISTANCE`, `NGB_VR_CINEMA_WIDTH` and `NGB_VR_FADE_ON_TRANSITION` are startup settings for now. `NGB_VR_CAPTURE_TRANSITIONS=1` captures each scene change, and `tools/vr/composite_layers.py` composites a capture's layers as each eye sees them. Details are in [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md#round-8-menus-movies-cutscenes-and-fades).
+
+With `NGB_VR=OFF` all 205 flat compile commands match `daa15f7`, and the preprocessed `backend.cpp`, `threaded.cpp`, `hle.cpp`, `shaders.cpp`, `texture.cpp`, `cutscene_skip.c` and `pc_menu.c` are byte-identical. The host checks passed 3/3.
+
 ### Round 9: Frame Controllers, 2026-12-02
 
 The VR game reads OpenXR actions directly into Xbox port 0. It doesn't open an SDL controller or require Steam Input. I use `XR_VALVE_frame_controller_interaction` and `/interaction_profiles/valve/frame_controller_valve`, the same profile as the probe. Steam owns its system button.

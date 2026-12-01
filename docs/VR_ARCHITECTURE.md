@@ -482,6 +482,71 @@ The runs are in `D:/code/ngb-vr/.claude/scratch/vr7/`: `r7-chapter/` and `r7-doj
 
 The bow crosshair needs a capture in first person with a bow. Fades over gameplay darken the world eyes but not the layer, because a veil drawn into the black/white passes would add coverage instead of dimming what's there; round 8's transitions need one shared fade for eyes, HUD and panels. Pieces before the last world draw that aren't a repeat (mist, spray) stay out of both, and they were placed for the native camera alone. World geometry nearer than 1.5 m can still overlap the HUD's edges. Menus, the pause screen and cutscenes are round 8; a 2D screen with no world already lands on this layer, and the Quick Menu's blurred background reads a target, so it's skipped. Round 6 hasn't started: each eye frame still redraws the newest 60 Hz game frame.
 
+## Round 8: Menus, Movies, Cutscenes and Fades
+
+Updated 2026-12-02.
+
+The whole game from boot now has a picture in the headset. Each retained frame is latched as world, panel, movie or cinema when it's sealed, from the producer's own state as that frame was drawn and from what the frame holds. The XR host keeps presenting at the display rate with fresh poses whatever the game is doing; nothing is ever drawn locked to the face.
+
+### What Decides the Scene
+
+`CaptureQuick` records four bits on the title's thread with the frame's draws: a Sofdec movie preparing or playing (`ngb_movie_active`), a native, host or quick menu owning input (`ngb_vr_menu_active`), the event runner `sub_001DBEE0` running (`ngb_vr_event_running`), and the HUD routine's own play test (`MEM32(0xD6AF00) == 1 && MEM8(0xDB5A63) >= 0x28`, `ngb_vr_in_play`). At seal:
+
+| Frame | Presented As |
+| --- | --- |
+| Movie bit | Movie: the game's picture on the cinema-sized screen |
+| Menu bit, or the flat port's own menu flag | Panel |
+| No main world camera, or an opaque full-screen picture after the last world draw (a chapter card, an item's screen) | Panel |
+| Event runner and not play, with a world camera | Cinema |
+| Otherwise | World |
+
+The event runner alone isn't enough. It loops through stretches of ordinary play too: the first run put Chapter 1's opening walk, health bar and all, on the cinema. Adding the play test keeps play in the world and leaves the waterfall shot on the cinema. The camera record `camera_to_view` copies (`ngb_vr_camera_record`) is logged as well; it was record 0 in both, so it doesn't separate them. Every change is logged as `[xr-scene] shown A -> B` and each frame's inputs every 120 frames as `[xr-scene] frame=...`.
+
+### How Each Scene Is Shown
+
+Panel: the frame's canonical picture, kept at seal (720x480, exactly what the flat game shows, its blur, dimming and fades included), on an opaque quad. It's world-locked with a yaw-only anchor at head height, placed when the scene changes and again on recentre, 2.0 m out and 50 degrees wide at 16:9 (`NGB_VR_MENU_DISTANCE`). It's redrawn once per game frame. With no world behind it, the projection layer is an opaque black cell of the fade swapchain at the eyes' own poses, so no eye is rendered at all. A menu over a world (pause, the Quick Menu) keeps redrawing that world in stereo with fresh poses, with a 40/64 black dim quad 0.6 m behind the panel.
+
+Movie: the same panel at the cinema's size, 3 m out and 3.6 m wide, so FMVs play at the game's own rate (each game frame's picture) and shape, black round them.
+
+Cinema: in-engine cutscenes go on a stereo cinema 3 m out and 3.6 m wide by default, as the playbook and the plan say. The reason that matters here: the game's cutscene cameras cut and pan every few seconds, and inside them those would be forced teleports and turns, and characters outside the cut camera aren't drawn. Each eye is the game's own camera and projection moved 32 mm to its side, shifted so whatever is 3 m from the camera sits on the screen (`makeCinemaEye`). The cutscene's 2D is drawn into the same picture at screen depth. The picture goes in the eye swapchains once per game frame and is submitted as its own projection layer over the black one; each view's pose is the screen's orientation at that eye's position and its FOV is the screen's corners from there (`screenLayerView`). `NGB_VR_CUTSCENES=immersive` keeps cutscenes in the world. Into the cinema at once, back to the world after 8 game frames without a cutscene.
+
+### One Fade
+
+Every change of scene goes to black at once, holds 0.25 s and comes up over 0.35 s (`NGB_VR_FADE_ON_TRANSITION=0` turns it off). The game's own fade over a world frame, an untextured one-colour source-over draw covering the screen after the last world draw, is now classified `shared-fade`: it's no longer drawn in the eyes, and its coverage (black or white) joins the transition fade. That one fade is a quad 1 m in front of the head, 6 m square, submitted last, so it darkens the eyes, the HUD, the panel and the cinema together. SteamVR here has no colour scale extension, so the quad shows one of 65 cells of a static 520x16 swapchain written once (black on top, white below, cell k covering k/64). Round 7's open item is closed: Chapter 1's fade-in from the cutscene showed `shared-fade` on draw 425 and darkened eyes and layer alike.
+
+### Cut Policy
+
+Nothing in the eye context carries history from one retained frame to the next. Every replay starts from cleared scene targets, and a consumer of unwritten scene history is skipped, so a camera cut can't blend or smear. Each frame is still marked `cut` when its main camera turns or moves more than a 60 Hz step allows (0.35 in any rotation element, 1.5 units), or when its scene changes, and the host counts them. Round 6's interpolation must never blend across that mark. Scene changes are covered by the black hold, so the extra frame a game draws from its old camera when it switches is never seen.
+
+### Evidence
+
+Two 262-second runs on a private test title went from boot through the boot movie, the title, the main menu, New Game, the prologue movie and its scrolling text, Chapter 1's opening cutscene and into play. Each capture writes both eye swapchains, the HUD and panel layers, the flat frame and `xr-<t>-layers.txt`, the exact layers submitted with their poses, sizes and FOVs. `tools/vr/composite_layers.py <cap>` ray-casts every eye pixel through those layers in submission order and writes `-seen-left/right.png` and a review sheet with the flat frame beside both eyes. Transitions are captured automatically at 0, 0.3 and 0.7 s (`NGB_VR_CAPTURE_TRANSITIONS=1`), plus every 6 s.
+
+Run 2, in `D:/code/ngb-vr/.claude/scratch/vr8/r8-run2/` (`review/` holds the sheets):
+
+| Transition | First Frame | 0.3 s | 0.7 s |
+| --- | --- | --- | --- |
+| Boot screens to the boot movie, and back | Black | Fade 0.82 | Movie on its screen, then the title panel |
+| Title to the prologue movie, and back | Black | Fade 0.82 | Panel |
+| Prologue text to Chapter 1 | Black (the game's own fade, 1.0) | Black | Black |
+| World to the cutscene cinema | Black | Fade 0.96 | Fade 0.44, the waterfall shot on the screen |
+| Cinema back to play | Black | Fade 0.84 | Play in stereo, the HUD on its layer |
+
+No transition shows a stale or half-faded picture. The flat game crossfades from the cutscene into play there; the headset is black through it. The world eyes in those captures look down at the desk the headset sits on, so the panel and cinema appear tilted in them, as they would to a wearer with their head tilted.
+
+| Scene, run 2, 2-second windows without captures | Eye fps | Missed | GPU per submission |
+| --- | --- | --- | --- |
+| Panel (boot, title, menus, prologue text) | 71.98 (71.77..72.02), 31 windows | 0 | 0.24 ms, redrawn once per game frame |
+| Movie | 71.99 (71.79..72.06), 32 windows | 0 | 0.23 ms |
+| Cinema (4 s shot) | 71.39, 1 window | 1 | 7.17 ms for both cinema eyes, once per game frame |
+| World, Chapter 1 play | 72.0 steady; one load stall at entry (0.38) | 14 at the load | 7.1..7.4 ms both eyes and HUD |
+
+The panel and movie numbers include the copy of the flat frame. The capture runs kept a copy of every flat frame for the review sheets, which adds a little to the world number against round 7's 6.5 ms. Run 1 measured the same: panel 71.93 fps with 0 missed, movie 71.95 with 2.
+
+### Still Open
+
+Pause, the Quick Menu, the save statue and the shop weren't reached: the scripted Start and D-pad presses at 205 and 220 s landed while the event runner was still inside the opening and opened nothing. They go through the same menu bit and panel path as the title's menus, and with a world behind them they keep the dimmed stereo world. The panel is always 16:9; the game's 4:3 mode would need its shape. The pointer, a VR Settings page and the frozen-preview settings view are later work. Two-pass cinema eyes at 1728x1728 cost what world eyes cost, once per game frame rather than per display frame.
+
 ## Round 9: OpenXR Controller Input
 
 Updated 2026-12-02.
@@ -556,6 +621,6 @@ A pass requires all 37 samples, exact button/axis values, neutral focus loss, re
 
 ## Later Rounds
 
-Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 needs frame-latched menu/movie/cinema composition, camera-cut history policy and one fade shared by the eyes and the layer. Menus aren't a usable VR interface yet.
+Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; pause and the Quick Menu still need a device capture.
 
 The game camera's angles and height are unchanged. World scale is still a startup override; a live setting remains later work. The reached waterfall and dojo effects are covered, but I haven't established coverage of other water and haze areas from this inventory alone.
