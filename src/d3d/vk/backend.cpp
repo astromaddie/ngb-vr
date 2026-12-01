@@ -2245,6 +2245,14 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     if (!depth && w==128 && h==128 && ContinuousGlowEnabled() && glow_targets_.count(s.data))
         scale=GlowTargetScale(uint32_t(scale_));
     uint32_t iw = w * scale, ih = h * scale;
+#ifdef NGB_VR
+    // Eye density is independent of the flat game's render scale. The native
+    // viewport still supplies guest coordinates; Vulkan covers the whole eye.
+    if (eye_frame_ && !eye_frame_->diagnosticIdentity && big) {
+        iw = eye_target_->width;
+        ih = eye_target_->height;
+    }
+#endif
     uint64_t key = uint64_t(s.data) << 1 | (depth ? 1 : 0) | ReplayKey();
     auto it = targets_.find(key);
     // MSAA (a quality setting) for the display-sized targets: the 3D and what is drawn over it
@@ -3807,6 +3815,38 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (prog) {
         if (!s.vs->hash) s.vs->hash = Hash(s.vs->program.data(), s.vs->program.size() * 4) | 1;
         vkey = Hash(&a.decode, 8, s.vs->hash ^ a.regs);
+#ifdef NGB_VR
+        // Inventory reached programs even when their modules came from the
+        // warm cache. Keep the exact draw constants with the program.
+        if (!retained_replay_) if (const char* dir = std::getenv("NGB_VR_INVENTORY_DIR")) {
+            static std::set<uint64_t> seen;
+            if (seen.insert(s.vs->hash).second) {
+                char path[1024];
+                std::snprintf(path, sizeof path, "%s/vs-%016llx.hlsl", dir, (unsigned long long)s.vs->hash);
+                if (FILE* file = std::fopen(path, "w")) {
+                    const auto source = VertexProgramHlsl(s.vs->program, a.regs, a.decode);
+                    std::fputs(source.c_str(), file); std::fclose(file);
+                }
+                std::snprintf(path, sizeof path, "%s/vs-%016llx.txt", dir, (unsigned long long)s.vs->hash);
+                if (FILE* file = std::fopen(path, "w")) {
+                    std::fprintf(file, "target %08x %u %u depth %u frame %u\n", s.rt.data, rt ? rt->gw : 0, rt ? rt->gh : 0, SimpleState(s, kMZFunc), presents_);
+                    for (auto word : s.vs->program) std::fprintf(file, "%08x ", word);
+                    std::fprintf(file, "\n");
+                    for (int m : {2, 3, 256}) {
+                        std::fprintf(file, "matrix %d", m);
+                        for (float x : s.transforms[m]) std::fprintf(file, " %.9g", x);
+                        std::fprintf(file, "\n");
+                    }
+                    for (size_t c = 0; c < 192; ++c) {
+                        std::fprintf(file, "c%zu", c);
+                        for (float x : s.vsc[c]) std::fprintf(file, " %.9g", x);
+                        std::fprintf(file, "\n");
+                    }
+                    std::fclose(file);
+                }
+            }
+        }
+#endif
     } else {
         vkey = Hash(&a.decode, 8, Hash(&s.vs_handle, 4, a.regs | 0x10000));
         if (a.pretransformed) vkey ^= 0x5A5A;

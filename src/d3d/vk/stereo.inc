@@ -53,6 +53,9 @@ void VulkanBackend::EyePresent(Target& front) {
     EndRendering();
     Begin();
     auto& target = *eye_target_;
+    if (target.eye == 0 && eye_count_ % 120 == 0)
+        std::fprintf(stderr, "[xr] eye_size render=%ux%u swapchain=%ux%u identity=%d\n",
+            front.img.w, front.img.h, target.width, target.height, eye_frame_->diagnosticIdentity);
     // The game stores display-encoded bytes in UNORM targets. Convert channel
     // order and size in UNORM, then copy bytes into the runtime's SRGB image;
     // a direct UNORM-to-SRGB blit would apply a second transfer curve.
@@ -118,6 +121,8 @@ void VulkanBackend::EyePresent(Target& front) {
         }
         std::snprintf(path, sizeof path, "%s/xr-%lld-%s.txt", directory, (long long)capture_time, target.eye ? "right" : "left");
         if (FILE* file = std::fopen(path, "w")) {
+            std::fprintf(file, "render_size %u %u swapchain_size %u %u\n",
+                front.img.w, front.img.h, target.width, target.height);
             const auto& view = eye_frame_->views.eyes[target.eye];
             std::fprintf(file, "retained %u identity %d stereo %u skipped_program %u skipped_2d %u skipped_camera %u\n",
                 retained_replay_->present, eye_frame_->diagnosticIdentity, eye_stereo_, eye_program_, eye_screen_, eye_other_);

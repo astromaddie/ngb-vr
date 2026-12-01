@@ -1,6 +1,6 @@
 # Ninja Gaiden Black on the Steam Frame
 
-2026-12-01
+2026-12-02
 
 This is the native Linux AArch64 build for the Steam Frame. It's the same game and the same Vulkan renderer as the other builds, cross-compiled from WSL with Zig against Valve's Steam Runtime ARM64 sysroot, and it runs flat as a Steam shortcut called `NGBFrame` under Steam Linux Runtime 4. The package has no game files in it. The launcher installs your retail USA disc image (title `5443000D`) on the Frame the first time it runs.
 
@@ -173,3 +173,7 @@ For an image check, create `NGB_VR_CAPTURE_TRIGGER` after setting `NGB_VR_CAPTUR
 The Chapter 1 image check used retained frame 13717: 459 stereo world draws per eye, 12 skipped programmable draws, 8 skipped 2D draws and no unmatched camera. Identity eyes were byte-identical and within 1/255 of the resized canonical picture. Near-ground disparity was 19.30 px versus 5.79 px on distant cliffs after FOV rectification. Scripted yaw and pitch moved the view in the expected direction. Repeated neutral captures were identical at matching FOVs; alternating runtime FOVs produced subpixel median reprojection residuals in both eyes, with no flip. Full camera, timing and ownership measurements are in [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md#round-3-fixed-function-stereo).
 
 The final 37.912-second Chapter 1 measurement averaged 72.006 stereo fps with zero additional predicted-time gaps, while the game averaged 59.986 fps. Both eyes together used 3.140 ms GPU on average, maximum 3.556 ms across 2760 pairs. The entire 21400-frame run had 3 gaps before that measurement and 10 from the deliberate image readback. The integrated flat ownership rerun also passed all 18 exact comparisons and six query checks. The complete `NGB_VR=OFF` game built with all 205 compile commands unchanged; the bridge host checks passed 1/1.
+
+### Sharp Eyes, 2026-12-02
+
+The primary eye targets now use the recommended 1728x1728 size; the flat game's targets stay at their own resolution. Chapter 1 held 71.997 stereo fps with zero additional prediction gaps over 39.627 seconds. GPU time for both eyes averaged 6.200 ms, maximum 7.501 ms across 2880 pairs. I inspected both swapchain pictures beside the waterfall and kept this size. Identity captures retain the native target size and still match the canonical picture within 1/255 after transfer. Programmable shader and effect coverage are measured separately in round 4 of [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md).

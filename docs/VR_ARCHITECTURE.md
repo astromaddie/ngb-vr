@@ -1,6 +1,6 @@
 # Ninja Gaiden Black VR Architecture
 
-2026-12-01
+2026-12-02
 
 This document records the VR build boundary, OpenXR host and retained renderer. Round 2 owns the consumed draw inputs and frame-start targets. Round 3 redraws the newest completed game frame for both eyes with fresh tracked views on the renderer's Vulkan device.
 
@@ -217,6 +217,18 @@ For this scene, a pass means identical identity eyes, maximum canonical resize e
 Programmable shaders produce Xbox screen-space positions through a different path from fixed function. Their position and camera-dependent outputs still need round 4's treatment, including matching EQUAL-depth overlays. Target-history ownership is needed now even though full eye-dependent effect classification belongs to round 4.
 
 Round 5 still needs guest visibility widening; replay cannot recover culled geometry. Round 6 must sample game-frame pairs at predicted display time while preserving the 60 Hz guest clock. The current interpolation scheduler returns one picture below 118 Hz, so it isn't a 72 Hz XR scheduler. Rounds 7 and 8 still need semantic HUD ownership and frame-latched cinema modes. Skipping screen-space draws alone doesn't isolate the backend's presentation histories.
+
+## Round 4: Eye Resolution
+
+Updated 2026-12-02.
+
+I draw primary eye colour and depth at the runtime's 1728x1728 recommendation. The guest still renders its canonical picture at 720x480. The eye's asymmetric projection comes from the same located view used for submission; changing raster density doesn't change that camera. Identity captures deliberately keep the canonical dimensions before the final swapchain transfer.
+
+The first Chapter 1 check held 71.997 stereo fps (71.89..72.10 across the log windows), with no added predicted-time gaps over 39.627 seconds. Both eyes used 6.200 ms GPU on average and 7.501 ms maximum over 2880 pairs, compared with round 3's 3.140 ms average. I kept the full recommended size because it leaves room inside the 13.889 ms display period. Startup and deliberate readbacks are outside this steady measurement.
+
+I inspected both 1728-square swapchain captures beside the waterfall. Rock edges, Ryu and the falling water have finer detail than the old 720x480 eye targets. Frame 15428 contains 459 supported world draws, 12 programmable draws still awaiting stereo treatment and 8 screen-space draws. The identity eyes match exactly; against the resized canonical picture their mean error is 0.128628/255 and maximum 1/255. The host checks and AArch64 package ELF checks passed.
+
+`NGB_VR_INVENTORY_DIR` writes each reached programmable shader and its first draw's constants and matrices, including warm-cache hits. The first run reached three programs. Their position constants match the retained camera's VP or WVP within 0.000006. Shader coverage and target dependencies are the next part of this round.
 
 ## Later Rounds
 
