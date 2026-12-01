@@ -514,6 +514,9 @@ struct Image {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     uint32_t w = 0, h = 0, layers = 1, levels = 1, samples = 1;
     bool depth = false;
+#ifdef NGB_VR
+    std::shared_ptr<char> lifetime;   // retained texture versions delay retirement through their last fence
+#endif
 };
 
 struct Target {
@@ -602,8 +605,155 @@ void DumpTexture(const TextureDesc& d, const FormatInfo& fi, const uint8_t* gues
     }
 }
 
-class VulkanBackend final : public Backend {
+#ifdef NGB_VR
+// Everything changed by a draw belongs to its logical frame. Vulkan bindings
+// and their fences stay separate from the history copied into a retained frame.
+struct RetainedHistory {
+    Peek pk_;
+    QuickPeek qk_;
+    bool pk_given_ = false;
+    bool play_seen_ = false;
+    struct ContinuousRecord { uint32_t data=0,frame=~0u; };
+    ContinuousRecord continuous_record_[3];
+    Image continuous_glow_[3];
+    uint32_t continuous_hits_[3]{};
+    ContinuousRecord glow_final_;   // Corrected and Off: the 128x128 the game's last blur drew this frame
+    int glow_stage_=-1;
+    Image glow_avg_;
+    Image glow_soft_[2];
+    std::set<uint32_t> glow_targets_;
+    Image quick_background_, quick_blur_, quick_full_;
+    int scale_ = 1, shadow_ = 1, aniso_level_ = 0, msaa_ = 1;
+    float hud_cover_ = 0;      // this frame's 2D picture area, in screens
+    bool hud_menu_ = false;    // the frame before was a full-screen menu (most of it 2D pictures)
+    float gauge_x_[4][2] = {}, gauge_prev_[4][2] = {};   // tall HUD gauges' columns (this frame, the one before)
+    float top_left_now_ = -1e30f, top_left_prev_ = -1e30f;   // how far the top-left HUD (the health bar) reaches
+    float mid_left_now_ = -1e30f, mid_left_own_ = -1e30f, mid_left_prev_ = -1e30f;   // and the line under the karma window
+    // The HUD in play on a screen not 16:9 (HudPlace): this frame's pieces, and the elements -- pieces near
+    // each other, together -- of the frame before, each with the side it keeps to
+    struct HudBox { float x0, x1, y0, y1; uint32_t at; float edge = -1; float bottom = -1; };   // (at: the draw's number in its frame;
+                                                                            // edge, bottom: HudPlace's hud_edge_ and, for a
+                                                                            // prompt, hud_bottom_y_ for it)
+    struct HudElem { float x0, x1, y0, y1, ax, ay; uint32_t seen; bool gauge; };
+    std::vector<HudBox> hud_boxes_;
+    std::vector<HudBox> hud_boxes_prev_;   // the frame before's (a piece drawn before the frame's 3D: the same quad, #219)
+    std::vector<HudBox> hud_gauge_boxes_;   // the frame before's pieces of tall side gauges (hud_gauge_piece)
+    std::vector<HudBox> hud_picture_boxes_;   // the frame before's pictures about the middle (hud_picture)
+    std::vector<HudElem> hud_elems_, hud_memory_;   // the frame before's; and those of the last half minute
+    // the frame's last 3D draw into the back buffer (its number): the HUD is drawn after it, what is drawn in
+    // screen space before it is the 3D's (mist, spray) -- not grouped as the HUD (a draw cannot know it as it
+    // is made: how many 3D draws a frame has changes from frame to frame)
+    uint32_t last3d_now_ = 0;
+    uint32_t last3d_prev_ = 0;   // the frame before's (the quick menu's blur under the HUD, #217)
+    bool quick_blurred_ = false; // this frame's picture blurred for the quick menu before its HUD
+    uint32_t fronts_[4] = {};    // the targets last presented (guest addresses: the game turns two or three in turn)
+    float hud_box_cover_ = 0;
+    // a menu over the paused game (the save statue's): the paused picture drawn this frame, and how much of
+    // the screen the 2D drawn over it covers -- little, and the game shows across the screen instead of bars
+    bool paused_now_ = false;
+    bool covered_now_ = false;   // this frame drew an opaque colour over the whole screen (so far)
+    uint32_t pic_tex_ = 0;   // this frame's opaque picture across the screen so far: its texture, its right end
+    float pic_x1_ = -1;
+    float paused_cover_ = 0;   // how much of the screen the frame before's HUD pieces covered (the trace's)
+    // a screen of panels over the game (a chapter clear's): an element large and about the middle, for 4 frames
+    // running; over once there has been none for 8
+    bool hud_panel_ = false;
+    int hud_panel_count_ = 0;
+    HudBox hud_panel_box_{}, hud_panel_seen_{};
+    bool hud_bottom_ = false;  // HudPlace's last piece: of an element kept to the bottom, not a gauge (a prompt)
+    float hud_edge_ = -1;      // HudPlace's last piece: its element's outer edge on the side it keeps to (-1 none)
+    float hud_bottom_y_ = -1;  // and its element's bottom (the prompt's: Compact shrinks it toward it)
+    uint32_t play_present_ = 0;   // the last frame with play's 3D (presents_): the prompt's frames just after it
+    // The top left's topmost element (the health bar's, with the karma window once it joins): its edge for HUD
+    // Aspect Corrected's anchor, taken once it has held for half a second (HudGroup, once a frame) -- the karma window
+    // slides in from the left past the bar, the element's edge moving with it, and the bar moved left and back. Other
+    // elements keep their own edges; after 10 frames without it (a load, the HUD hidden) the next one is taken at once
+    bool tl_held_ok_ = false;
+    float tl_held_ = 0, tl_cand_ = 0, tl_y0_ = 0;   // (tl_y0_: the held element's top, to find it again)
+    uint32_t tl_since_ = 0, tl_seen_ = 0;
+    float tl_box_[4] = {1e30f, 1e30f, 1e30f, 1e30f};
+    bool hud_known_ = false;
+    int gauges_now_ = 0;
+    uint32_t offscreen3d_ = 0;   // this frame's 3D draws into smaller targets (shadows, reflections, effects)
+    uint32_t threed_ = 0, threed_prev_ = 0;
+    uint32_t frame_ = 0;
+    uint32_t presents_ = 0;
+    bool async_now_ = false;
+    uint64_t compile_us_ = 0;
+    uint32_t compiles_ = 0, pipes_made_ = 0;
+    struct Stats { uint32_t draws, noasm, notarget, nopipe, drawn, clears, copies, passes; } st_{};
+    std::unordered_map<uint32_t, uint32_t> rt_draws_;
+    std::unordered_map<uint64_t, Target> targets_;
+    uint32_t id_count_ = 0;
+};
+struct RetainedSubmission {
+    static constexpr uint32_t kVisQueries = 512;
+    struct VisQuery { uint32_t test; float div; };
+    VkQueryPool vis_pool_[2] = {};
+    // NGB_D3D_STATS: each command buffer's GPU time (timestamps at its start and end) and the render thread's waits
+    // for the GPU in Submit, per frame in the stats line
+    VkQueryPool ts_pool_[2] = {};
+    bool ts_written_[2] = {};
+    double ts_period_ns_ = 0;
+    uint64_t gpu_ns_ = 0, sync_us_ = 0;
+    uint32_t syncs_ = 0, stat_frames_ = 0;
+    std::vector<VisQuery> vis_q_[2];
+    std::vector<std::pair<uint32_t, uint32_t>> vis_end_[2];   // test, report slot
+    std::unordered_map<uint32_t, double> vis_sum_;
+    uint32_t vis_test_ = 0;
+    bool vis_on_ = false;
+    VkCommandPool pool_ = VK_NULL_HANDLE;
+    // two frames in flight: the game records the next while the GPU draws the last; cmd_, fence_ and
+    // the ring's half are the recording slot's
+    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+    VkFence fence_ = VK_NULL_HANDLE;
+    VkCommandBuffer cmds_[2] = {};
+    // a frame's commands in more than one command buffer (SplitCommands), submitted together with the last
+    std::vector<VkCommandBuffer> extra_[2];
+    size_t extra_at_[2] = {};
+    std::vector<VkCommandBuffer> pending_;
+    VkFence fences_[2] = {};
+    std::vector<VkDescriptorPool> set_pools_[2];
+    size_t set_pool_at_[2] = {};
+    bool submitted_[2] = {};
+    int slot_ = 0;
+    struct Retired { Image img; VkImageView view; uint32_t frame; };
+    std::vector<Retired> graveyard_;
+    bool recording_ = false;
+    VkBuffer ring_ = VK_NULL_HANDLE;
+    VmaAllocation ring_mem_ = nullptr;
+    uint8_t* ring_cpu_ = nullptr;
+    VkDeviceSize ring_pos_ = 0;
+    uint32_t ring_epoch_ = 0;
+    struct Reuse {
+        std::vector<uint8_t> bytes;
+        VkDeviceSize at = 0;
+        uint32_t epoch = ~0u;
+    };
+    Reuse vc_reuse_, dc_reuse_;
+    uint32_t reuse_hits_ = 0, reuse_misses_ = 0;
+    Target* bound_rt_ = nullptr;
+    Target* draw_rt_ = nullptr;      // the colour target of the draw whose textures are being bound
+    Target* bound_ds_ = nullptr;
+    bool rendering_ = false;
+};
+#endif
+
+class VulkanBackend final : public Backend
+#ifdef NGB_VR
+    , private RetainedHistory, private RetainedSubmission
+#endif
+{
 public:
+#ifdef NGB_VR
+    std::unique_ptr<RetainedFrame> RetainBegin() override;
+    void RetainSeal(RetainedFrame&, const Surface&) override;
+    void RetainReplayBegin(RetainedFrame&) override;
+    void RetainReplayEnd() override;
+    void RetainDiscard(std::unique_ptr<RetainedFrame>) override;
+    bool RetainQueryActive() const override { return vis_on_; }
+    uint32_t RetainQueryId() const override { return vis_on_ ? vis_test_ : 0; }
+#endif
     ~VulkanBackend() override;
     bool Init(uint32_t width, uint32_t height) override;
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
@@ -664,7 +814,12 @@ public:
     // (each replay of a frame its own set, bits 61-62 its index: an effect building on its last picture steps once
     // a frame in each, as in the game's)
     static constexpr uint64_t kReplayBits = 3ull << 61;
-    uint64_t ReplayKey() const { return replay_ ? uint64_t(replay_index_) << 61 : 0; }
+    uint64_t ReplayKey() const {
+#ifdef NGB_VR
+        if (retained_replay_) return 0;   // a separate target map, including its depth and feedback
+#endif
+        return replay_ ? uint64_t(replay_index_) << 61 : 0;
+    }
     bool hold_ = false;     // the frame's picture kept for ShowHeld
     Image* held_ = nullptr;
     void VisibilityEnd(uint32_t report_va) override;
@@ -674,11 +829,52 @@ public:
     void UseQuick(const QuickPeek& q) override { qk_ = q; }
 
 private:
+#ifdef NGB_VR
+    using RetainedSubmission::fence_;
+    struct RetainedDraw;
+    struct Retained;
+    Retained* retaining_ = nullptr;
+    Retained* retained_replay_ = nullptr;
+    RetainedDraw* retained_draw_ = nullptr;
+    size_t retained_at_ = 0;
+    std::unordered_map<uint32_t, uint32_t> retained_query_expected_;
+    RetainedHistory canonical_history_;
+    RetainedSubmission other_submission_;
+    bool retained_submission_ready_ = false;
+    bool InitRetainedSubmission();
+    void DestroyRetainedSubmission();
+    void CloneRetainedHistory(RetainedHistory& dst, RetainedHistory& src);
+    void RetireRetainedHistory(RetainedHistory& h);
+    void CopyRetainedImage(Image& dst, Image& src);
+    std::vector<uint8_t> ReadRetainedImage(Image& src, VkImageAspectFlagBits aspect);
+    uint64_t RetainedBaselineHash(Retained& frame);
+    void RetainedPresent(const Surface& front);
+    int GlowMode() const;
+    bool ContinuousGlowEnabled() const { return GlowMode() == 1; }
+    bool GlowCorrected() const { return GlowMode() == 2; }
+    bool GlowOff() const { return GlowMode() == 3; }
+    GlowFootprintValues GlowFootprint() const;
+    double SparkAspect() const;
+    VkImageView BindRetainedTexture(const State& s, int stage, TexInfo& info, bool& from_target);
+    VkImageView BindTargetTexture(Target& t, const TextureDesc& desc, TexInfo& info, bool& from_target);
+    void InvalidateContinuousGlow(uint32_t data);
+    int ContinuousGlowStage(const State& s,const Assembled& a,uint32_t count,bool chained=true);
+#endif
+    int RetainedSetting(int which) const;
+    bool RetainedReplay() const {
+#ifdef NGB_VR
+        return retained_replay_ != nullptr;
+#else
+        return false;
+#endif
+    }
     // the game's side of the call being drawn (gpu::Peek) and of the frame (QuickPeek): taken here at the call, or
     // given by a render thread's capture (pk_given_) -- the drawing reads these, never the game itself
+#ifndef NGB_VR
     Peek pk_;
     QuickPeek qk_;
     bool pk_given_ = false;
+#endif
     uint32_t towers_lo_ = 0, towers_hi_ = 0;   // the towers' chunk's data, up to the next loaded chunk's
     uint32_t towers_frame_ = ~0u, peek_frames_ = 0;
     // ngb_2d_screen_frame as of the call: a 2D screen, knowing the 3D drawn so far this frame
@@ -687,7 +883,9 @@ private:
     bool ScreenFrame(uint32_t threed) const {
         return (pk_.screen & 1) || ((pk_.screen & 2) && !(pk_.screen & 4) && threed < 30);
     }
-    bool play_seen_ = false;   // a draw of this frame came after the HUD routine found play
+#ifndef NGB_VR
+    bool play_seen_ = false;
+#endif   // a draw of this frame came after the HUD routine found play
     // device: the NV2A renderer's, shared, when NGB_RENDERER=d3d (its presenter then shows our
     // frames in the game window); else one of our own, drawing unseen (mirror mode)
     bool CreateInstance();
@@ -696,6 +894,7 @@ private:
     bool FinishDevice();
     bool shared_ = false;
     void QueueSubmit(const VkSubmitInfo& si, VkFence fence);
+#ifndef NGB_VR
     struct ContinuousRecord { uint32_t data=0,frame=~0u; };
     ContinuousRecord continuous_record_[3];
     Image continuous_glow_[3];
@@ -703,14 +902,21 @@ private:
     void InvalidateContinuousGlow(uint32_t data);
     int ContinuousGlowStage(const State& s,const Assembled& a,uint32_t count,bool chained=true);
     ContinuousRecord glow_final_;   // Corrected and Off: the 128x128 the game's last blur drew this frame
-    int glow_stage_=-1;             // Corrected: this draw's stage of the game's chain (ClassifyGlowTarget)
-    Image glow_avg_;                // Corrected: the bright pass averaged to the console's 256x256
+    int glow_stage_=-1;
+#endif             // Corrected: this draw's stage of the game's chain (ClassifyGlowTarget)
+#ifndef NGB_VR
+    Image glow_avg_;
+#endif                // Corrected: the bright pass averaged to the console's 256x256
     bool ContinuousGlowPass(Image& input,Image& output,uint32_t w,uint32_t h,int stage,const float* threshold);
     void ApplyContinuousGlow(const State& s,const Assembled& a,uint32_t count,Target& rt,const DrawConstants& c);
+#ifndef NGB_VR
     Image glow_soft_[2];
+#endif
     VkSampler glow_soft_sampler_=VK_NULL_HANDLE;
     bool SoftenGlow(Image& source);
+#ifndef NGB_VR
     std::set<uint32_t> glow_targets_;
+#endif
     void ClassifyGlowTarget(const State& s,const Assembled& a,uint32_t count);
 
     Image display_[8];   // copies of the front buffer for the presenter, in turn (up to four a frame interpolating)
@@ -724,7 +930,9 @@ private:
     Image crosshair_layer_;   // Bow Crosshair (Crosshair, quick_menu.inc)
     std::vector<uint32_t> crosshair_pending_;
     bool crosshair_made_ = false;
-    Image quick_background_, quick_blur_, quick_full_;   // the quick menu's paused background: small, its blur's
+#ifndef NGB_VR
+    Image quick_background_, quick_blur_, quick_full_;
+#endif   // the quick menu's paused background: small, its blur's
                                                           // other half, and the frame blitted for it
     VkSampler quick_sampler_ = VK_NULL_HANDLE;
     void QuickMenu(Image& dst);
@@ -758,7 +966,9 @@ private:
     int display_next_ = 0;
     // the quality settings (nv2a_quality_get), read once a frame: display-sized targets render
     // at scale_ times their size, small depth-only ones (shadow maps) at shadow_ times
+#ifndef NGB_VR
     int scale_ = 1, shadow_ = 1, aniso_level_ = 0, msaa_ = 1;
+#endif
     bool anisotropy_ = false;
     bool bc_ = true;   // the GPU reads DXT (textureCompressionBC); without it (Mali, Adreno) DXT is decoded to BGRA
     bool wide_lines_ = false;   // lines wider than a pixel (the sparks of a hit are 2.7 to 3, #51)
@@ -771,6 +981,7 @@ private:
     float line_max_ = 1.0f;
     VkSampleCountFlags ms_counts_ = VK_SAMPLE_COUNT_1_BIT;   // the device's for colour and depth together
     void ReadQuality();
+#ifndef NGB_VR
     float hud_cover_ = 0;      // this frame's 2D picture area, in screens
     bool hud_menu_ = false;    // the frame before was a full-screen menu (most of it 2D pictures)
     float gauge_x_[4][2] = {}, gauge_prev_[4][2] = {};   // tall HUD gauges' columns (this frame, the one before)
@@ -806,8 +1017,10 @@ private:
     // running; over once there has been none for 8
     bool hud_panel_ = false;
     int hud_panel_count_ = 0;
-    HudBox hud_panel_box_{}, hud_panel_seen_{};   // the panel's box (the union of the frames it was seen in)
+    HudBox hud_panel_box_{}, hud_panel_seen_{};
+#endif   // the panel's box (the union of the frames it was seen in)
     void HudPlace(float x0, float x1, float y0, float y1, float w, float h, float& ax, float& ay);
+#ifndef NGB_VR
     bool hud_bottom_ = false;  // HudPlace's last piece: of an element kept to the bottom, not a gauge (a prompt)
     float hud_edge_ = -1;      // HudPlace's last piece: its element's outer edge on the side it keeps to (-1 none)
     float hud_bottom_y_ = -1;  // and its element's bottom (the prompt's: Compact shrinks it toward it)
@@ -819,15 +1032,20 @@ private:
     bool tl_held_ok_ = false;
     float tl_held_ = 0, tl_cand_ = 0, tl_y0_ = 0;   // (tl_y0_: the held element's top, to find it again)
     uint32_t tl_since_ = 0, tl_seen_ = 0;
-    float tl_box_[4] = {1e30f, 1e30f, 1e30f, 1e30f};   // that element's box this frame (as hud_elems_ has it)
+    float tl_box_[4] = {1e30f, 1e30f, 1e30f, 1e30f};
+#endif   // that element's box this frame (as hud_elems_ has it)
     bool TlHeldElem(const HudElem& e) const {
         return e.x0 == tl_box_[0] && e.x1 == tl_box_[1] && e.y0 == tl_box_[2] && e.y1 == tl_box_[3];
     }
-    bool hud_known_ = false;   // HudPlace's last piece: part of an element of the frames before (the HUD's)
+#ifndef NGB_VR
+    bool hud_known_ = false;
+#endif   // HudPlace's last piece: part of an element of the frames before (the HUD's)
     void HudGroup(float w, float h);
+#ifndef NGB_VR
     int gauges_now_ = 0;
     uint32_t offscreen3d_ = 0;   // this frame's 3D draws into smaller targets (shadows, reflections, effects)
-    uint32_t threed_ = 0, threed_prev_ = 0;   // 3D draws into the back buffer, this frame and the one before:
+    uint32_t threed_ = 0, threed_prev_ = 0;
+#endif   // 3D draws into the back buffer, this frame and the one before:
                                               // a screen with them is play (an underwater overlay is no menu)
     VolkDeviceTable d_{};
     struct SigMemo { uint64_t frame = 0, sig = 0, stamp = 0; bool stamped = false; };
@@ -836,6 +1054,7 @@ private:
     // the title's visibility tests (the sun's lens flare, #35): each draw in one counted by an occlusion query,
     // per frame slot; when the slot's frame is done, the counts summed per test, in console pixels, and
     // written to each ended test's report slot as the GPU would (xemu's renderer, not drawing, would say 0)
+#ifndef NGB_VR
     static constexpr uint32_t kVisQueries = 512;
     struct VisQuery { uint32_t test; float div; };
     VkQueryPool vis_pool_[2] = {};
@@ -844,8 +1063,13 @@ private:
     VkQueryPool ts_pool_[2] = {};
     bool ts_written_[2] = {};
     double ts_period_ns_ = 0;
+#endif
+#ifndef NGB_VR
     uint64_t gpu_ns_ = 0, sync_us_ = 0;
+#endif
+#ifndef NGB_VR
     uint32_t syncs_ = 0, stat_frames_ = 0;
+#endif
     void TsEnd() {
         if (ts_pool_[slot_]) d_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool_[slot_], 1);
     }
@@ -857,11 +1081,13 @@ private:
             gpu_ns_ += uint64_t(double(t[1] - t[0]) * ts_period_ns_);
         ts_written_[slot] = false;
     }
+#ifndef NGB_VR
     std::vector<VisQuery> vis_q_[2];
     std::vector<std::pair<uint32_t, uint32_t>> vis_end_[2];   // test, report slot
     std::unordered_map<uint32_t, double> vis_sum_;
     uint32_t vis_test_ = 0;
     bool vis_on_ = false;
+#endif
     void VisResults(int slot);
     VkInstance inst_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
@@ -873,6 +1099,7 @@ private:
     VkFormat ds_format_ = VK_FORMAT_D24_UNORM_S8_UINT;
 
     // the frame's commands
+#ifndef NGB_VR
     VkCommandPool pool_ = VK_NULL_HANDLE;
     // two frames in flight: the game records the next while the GPU draws the last; cmd_, fence_ and
     // the ring's half are the recording slot's
@@ -883,23 +1110,32 @@ private:
     std::vector<VkCommandBuffer> extra_[2];
     size_t extra_at_[2] = {};
     std::vector<VkCommandBuffer> pending_;
+#endif
     void SplitCommands();
     void SubmitWith(VkFence fence);
+#ifndef NGB_VR
     VkFence fences_[2] = {};
+#endif
     // Set 0 per draw: pushed (VK_KHR_push_descriptor), or on a driver without it (the Mali drivers of many MediaTek
     // phones, #158 #159) written to a set from the frame slot's pools and bound -- the pools emptied with the slot's
     // command buffer. NGB_D3D_NO_PUSH=1 takes the second way anywhere, for testing.
     bool push_ = true;
+#ifndef NGB_VR
     std::vector<VkDescriptorPool> set_pools_[2];
     size_t set_pool_at_[2] = {};
+#endif
     bool PushSet(uint32_t n, const VkWriteDescriptorSet* w);
     void ResetSets(int slot);
+#ifndef NGB_VR
     bool submitted_[2] = {};
     int slot_ = 0;
+#endif
     void EndFrame();
     // images no longer used, destroyed once no frame in flight can use them
+#ifndef NGB_VR
     struct Retired { Image img; VkImageView view; uint32_t frame; };
     std::vector<Retired> graveyard_;
+#endif
     const bool bumpcheck_ = std::getenv("NGB_D3D_BUMPCHECK") != nullptr;
     uint64_t bump_key_ = 0;           // textures_ key of the bump map last bound (NGB_D3D_BUMPCHECK)
     void BumpCheck(Tex& tx, const char* when);
@@ -907,24 +1143,34 @@ private:
     void Retire(Image& img, VkImageView extra = VK_NULL_HANDLE);
     size_t EvictTextures(uint32_t idle_frames);   // textures unused that many frames: retired (#81)
     void QuadSnap(const State& s, const Assembled& a, uint32_t count, bool quad, uint32_t samples, DrawConstants& c);
+#ifndef NGB_VR
     bool recording_ = false;
-    uint32_t id_count_ = 0, id_file_frame_ = ~0u;   // NGB_D3D_IDVIEW=2
+#endif
+#ifndef NGB_VR
+    uint32_t id_count_ = 0;
+#endif
+    uint32_t id_file_frame_ = ~0u;   // NGB_D3D_IDVIEW=2
     FILE* id_file_ = nullptr;
     uint32_t section_pulled_ = 0;   // the drawbridge towers' draws pulled this frame (NGB_D3D_SECTION_LOG)
     void Begin();
     void Submit();
+#ifndef NGB_VR
     uint32_t frame_ = 0;
+#endif
 
     // the upload ring
+#ifndef NGB_VR
     VkBuffer ring_ = VK_NULL_HANDLE;
     VmaAllocation ring_mem_ = nullptr;
     uint8_t* ring_cpu_ = nullptr;
     VkDeviceSize ring_pos_ = 0;
+#endif
     VkDeviceSize ringAlign_ = 256;
     VkDeviceSize Upload(const void* data, VkDeviceSize bytes, VkDeviceSize align);
     // A draw's constants (the vertex shader's 3 KB, DrawConstants) as the last draw had them are used again where
     // they lie in the ring, not copied once more: on a phone the ring is uncached memory and these copies were
     // most of the render thread's memcpy time. Only while the ring has not started over (ring_epoch_).
+#ifndef NGB_VR
     uint32_t ring_epoch_ = 0;
     struct Reuse {
         std::vector<uint8_t> bytes;
@@ -932,7 +1178,10 @@ private:
         uint32_t epoch = ~0u;
     };
     Reuse vc_reuse_, dc_reuse_;
-    uint32_t reuse_hits_ = 0, reuse_misses_ = 0;   // (NGB_D3D_STATS)
+#endif
+#ifndef NGB_VR
+    uint32_t reuse_hits_ = 0, reuse_misses_ = 0;
+#endif   // (NGB_D3D_STATS)
     VkDeviceSize UploadReused(Reuse& r, const void* data, VkDeviceSize bytes, VkDeviceSize align);
 
     // images
@@ -942,17 +1191,21 @@ private:
     void Barrier(Image& img, VkImageLayout to);
 
     // targets
+#ifndef NGB_VR
     std::unordered_map<uint64_t, Target> targets_;
+#endif
     Target* EnsureTarget(const Surface& s, bool depth);
     Target* MakeTarget(const Surface& s, bool depth, uint64_t key, uint32_t w, uint32_t h, uint32_t iw, uint32_t ih,
                        uint32_t samples);
+#ifndef NGB_VR
     Target* bound_rt_ = nullptr;
     Target* draw_rt_ = nullptr;      // the colour target of the draw whose textures are being bound
     Target* bound_ds_ = nullptr;
     bool rendering_ = false;
+#endif
     void BeginRendering(Target* rt, Target* ds);
     bool TargetStamp(const Target& t, uint64_t& stamp);
-    void StampTarget(Target& t) { t.stamped = TargetStamp(t, t.stamp); }
+    void StampTarget(Target& t) { if (!RetainedReplay()) t.stamped = TargetStamp(t, t.stamp); }
     void EndRendering();
     void FillMs(Target& t);    // MSAA image from the plain one (a picture kept across a setting change)
     VkSampler fill_sampler_ = VK_NULL_HANDLE;
@@ -999,7 +1252,9 @@ private:
     std::unordered_map<PipeKey, bool, PipeHash> pending_pipes_;
     std::unordered_map<PipeKey, bool, PipeHash> known_pipes_;   // the seed's and earlier sessions' (cache_mu_)
     bool async_ = true;      // the setting
+#ifndef NGB_VR
     bool async_now_ = false; // for the draw being made (the backend's own passes make theirs at once)
+#endif
     uint64_t compile_budget_us_ = 4000;
     bool Defer() const { return async_now_ && compile_us_ >= compile_budget_us_; }   // this one to the thread
     void Compiler();
@@ -1022,12 +1277,18 @@ private:
     VkPipeline MakePipeline(const PipeKey& k, VkShaderModule vs, VkShaderModule ps);
     std::string CurrentVertexProgramRecipe(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode,
                                            uint32_t quad, std::vector<uint8_t>& out);
+#ifndef NGB_VR
     uint64_t compile_us_ = 0;      // this frame's shader and pipeline making
     uint32_t compiles_ = 0, pipes_made_ = 0;
+#endif
 
     // NGB_D3D_STATS: per frame, what the draws came to
+#ifndef NGB_VR
     struct Stats { uint32_t draws, noasm, notarget, nopipe, drawn, clears, copies, passes; } st_{};
+#endif
+#ifndef NGB_VR
     std::unordered_map<uint32_t, uint32_t> rt_draws_;
+#endif
     bool stats_ = false;
 
     // dumps
@@ -1038,7 +1299,10 @@ private:
     uint32_t trace_pic_until_ = 0;   // NGB_TRACE_NOPIC=copy: pictures only around a copy into a 512x512 target
     Image trace_img_;         // the front buffer, small, for its picture
     void TraceFrame(Target& t);
-    uint32_t dump_from_ = 0, dump_count_ = 0, presents_ = 0;
+    uint32_t dump_from_ = 0, dump_count_ = 0;
+#ifndef NGB_VR
+    uint32_t presents_ = 0;
+#endif
     void Dump(Target& t, const char* name = nullptr);
 };
 
@@ -1050,6 +1314,18 @@ private:
             return false;                                                           \
         }                                                                           \
     } while (0)
+
+#ifdef NGB_VR
+#include "retained.inc"
+#endif
+
+int VulkanBackend::RetainedSetting(int which) const {
+#ifdef NGB_VR
+    if (retained_draw_) return which == 41 ? retained_draw_->compact :
+                              which == 42 ? retained_draw_->shaped : retained_draw_->quick_frozen;
+#endif
+    return which < 0 ? ngb_quick_frozen() : ngb_pc_setting(which);
+}
 
 bool VulkanBackend::CreateInstance() {
     if (volkGetInstanceVersion() == 0 && volkInitialize() != VK_SUCCESS) return false;
@@ -1342,6 +1618,13 @@ bool VulkanBackend::Init(uint32_t, uint32_t) {
 }
 
 VulkanBackend::~VulkanBackend() {
+#ifdef NGB_VR
+    if (retained_submission_ready_) {
+        std::swap(static_cast<RetainedSubmission&>(*this), other_submission_);
+        DestroyRetainedSubmission();
+        std::swap(static_cast<RetainedSubmission&>(*this), other_submission_);
+    }
+#endif
     stop_ = true;
     if (prewarm_.joinable()) prewarm_.join();
     {
@@ -1369,6 +1652,13 @@ VulkanBackend::~VulkanBackend() {
         }
     }
     if (dev_) {
+#ifdef NGB_VR
+        for (auto& retired : graveyard_) {
+            if (retired.view) d_.vkDestroyImageView(dev_, retired.view, nullptr);
+            DestroyImage(retired.img);
+        }
+        graveyard_.clear();
+#endif
         for (auto& image:continuous_glow_) DestroyImage(image);
         for (auto& image:glow_soft_) DestroyImage(image);
         DestroyImage(glow_avg_);
@@ -1549,7 +1839,11 @@ void VulkanBackend::EndFrame() {
     ring_epoch_++;
     // what the finished frames last used
     for (size_t i = 0; i < graveyard_.size();) {
-        if (graveyard_[i].frame + 2 <= frame_ + 1) {
+        if (graveyard_[i].frame + 2 <= frame_ + 1
+#ifdef NGB_VR
+            && graveyard_[i].img.lifetime.use_count() <= 1
+#endif
+        ) {
             if (graveyard_[i].view) d_.vkDestroyImageView(dev_, graveyard_[i].view, nullptr);
             DestroyImage(graveyard_[i].img);
             graveyard_[i] = graveyard_.back();
@@ -1558,7 +1852,7 @@ void VulkanBackend::EndFrame() {
             i++;
         }
     }
-    if (frame_ % 60 == 0) {   // once a second: textures unused for 30 s go (EvictTextures)
+    if (!RetainedReplay() && frame_ % 60 == 0) {   // once a second: textures unused for 30 s go (EvictTextures)
         size_t gone = EvictTextures(1800 * uint32_t(hold_ ? pictures_ : 1));   // (a submit a picture)
         static const bool stats = std::getenv("NGB_D3D_TEXSTATS") != nullptr;
         if (stats) {
@@ -1825,6 +2119,9 @@ bool VulkanBackend::CreateImage(Image& img, VkFormat fmt, uint32_t w, uint32_t h
     ci.samples = VkSampleCountFlagBits(samples);
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = usage;
+#ifdef NGB_VR
+    ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+#endif
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     VKCHECK(vmaCreateImage(vma_, &ci, &aci, &img.image, &img.mem, nullptr));
@@ -1841,6 +2138,9 @@ bool VulkanBackend::CreateImage(Image& img, VkFormat fmt, uint32_t w, uint32_t h
     img.layers = layers;
     img.levels = levels;
     img.depth = depth;
+#ifdef NGB_VR
+    img.lifetime = std::make_shared<char>();
+#endif
     img.samples = samples;
     img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
@@ -2044,6 +2344,15 @@ void VulkanBackend::VisResults(int slot) {
         auto it = vis_sum_.find(e.first);
         uint32_t count = it == vis_sum_.end() ? 0 : uint32_t(std::lround(it->second));
         if (it != vis_sum_.end()) vis_sum_.erase(it);
+#ifdef NGB_VR
+        auto expected = retained_query_expected_.find(e.first);
+        if (expected != retained_query_expected_.end()) {
+            std::fprintf(stderr, "[retain] query result=%u baseline=%u unchanged=%d test=%u\n",
+                         count, expected->second, count == expected->second, e.first);
+            if (count != expected->second) ngb_renderer_fatal("Replay changed the canonical query result.");
+            retained_query_expected_.erase(expected);
+        }
+#endif
         // the title's thread reads the slot meanwhile (with the render thread, frames later than it ended the
         // test): the count and the end word first, the stamp that says the report is in last, in one store
         uint8_t* p = static_cast<uint8_t*>(HostPtr(e.second));
@@ -2451,10 +2760,54 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
         at[n].clearValue.depthStencil = {std::clamp(z, 0.0f, 1.0f), stencil & 0xFF};
         n++;
     }
-    if (trace_)
+    if (!RetainedReplay() && trace_)
         std::fprintf(trace_, "%u clear rt %08X flags %X color %08X rects %u n %u\n", presents_, s.rt.data, flags, color, count, n);
     if (n) d_.vkCmdClearAttachments(cmd_, n, at, uint32_t(rs.size()), rs.data());
 }
+
+#ifdef NGB_VR
+VkImageView VulkanBackend::BindTargetTexture(Target& t, const TextureDesc& d, TexInfo& info, bool& from_target) {
+        if ((d.width != t.gw || d.height != t.gh) && told_size_.size() < 32 && told_size_.insert(d.data).second)
+            std::fprintf(stderr, "[D3D] texture @%08X fmt %X %ux%u reads a target of %ux%u\n", d.data, d.format, d.width,
+                         d.height, t.gw, t.gh);
+        if (&t == bound_rt_ || &t == bound_ds_) EndRendering();
+        if (&t == draw_rt_ && !t.img.depth) {
+            // The draw reads the target it draws into (a glow or water pass building on its last picture):
+            // Vulkan leaves sampling an image while it is the colour attachment undefined (validation VUID
+            // 00344; AMD read the old picture, other drivers need not). It reads a copy of the picture as
+            // it is before the draw, which is what such a pass can count on the console too.
+            if (!t.fb.image && told_size_.size() < 64 && told_size_.insert(d.data | 1).second)
+                std::fprintf(stderr, "[D3D] target @%08X %ux%u read by a draw into it: from a copy\n", d.data, t.gw, t.gh);
+            if (t.fb.image && (t.fb.w != t.img.w || t.fb.h != t.img.h)) Retire(t.fb);
+            if (!t.fb.image && !CreateImage(t.fb, t.img.format, t.img.w, t.img.h, 1, 1, false, false,
+                                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1, false))
+                return VK_NULL_HANDLE;
+            Barrier(t.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            Barrier(t.fb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageCopy c{};
+            c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.extent = {t.img.w, t.img.h, 1};
+            d_.vkCmdCopyImage(cmd_, t.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.fb.image,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+            Barrier(t.fb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            from_target = true;
+            return t.fb.view;
+        }
+        if (t.img.depth) info.shadow = (d.format == 0x2C || d.format == 0x30) ? 2 : 1;
+        static const bool shbar = std::getenv("NGB_D3D_SHADOW_BARRIER") != nullptr;   // #50 test: everything before, done
+        if (shbar && t.img.depth) {
+            EndRendering();
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            d_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
+                                    0, nullptr, 0, nullptr);
+        }
+        Barrier(t.img, t.img.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        from_target = true;
+        return t.img.view;
+}
+#endif
 
 // a texture stage: a target the title draws into and reads back, or a texture from guest memory
 VkImageView VulkanBackend::BindTexture(const State& s, int stage, TexInfo& info, bool& from_target) {
@@ -2510,6 +2863,9 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, TexInfo& info,
             std::fprintf(stderr, "[D3D] texture @%08X fmt %X %ux%u levels %u: a target's memory (%ux%u), read as the texture\n",
                          d.data, d.format, d.width, d.height, d.levels, tit->second.gw, tit->second.gh);
     } else if (tit != targets_.end() && !d.cube && d.depth == 1) {
+#ifdef NGB_VR
+        return BindTargetTexture(tit->second, d, info, from_target);
+#else
         Target& t = tit->second;
         if ((d.width != t.gw || d.height != t.gh) && told_size_.size() < 32 && told_size_.insert(d.data).second)
             std::fprintf(stderr, "[D3D] texture @%08X fmt %X %ux%u reads a target of %ux%u\n", d.data, d.format, d.width,
@@ -2550,6 +2906,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, TexInfo& info,
         Barrier(t.img, t.img.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         from_target = true;
         return t.img.view;
+#endif
     }
     if (fi.host == Host::None || info.kind == kTex3D) return VK_NULL_HANDLE;
     // the texture's bytes and palette
@@ -3325,7 +3682,39 @@ void VulkanBackend::CaptureQuick(QuickPeek& q) {
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (!pk_given_) CapturePeek(s, pk_);
     st_.draws++;
+#ifdef NGB_VR
+    retained_draw_ = nullptr;
+    struct ResetRetainedDraw {
+        RetainedDraw*& value;
+        ~ResetRetainedDraw() { value = nullptr; }
+    } reset_retained_draw{retained_draw_};
+    if (retained_replay_) {
+        if (retained_at_ >= retained_replay_->draws.size()) ngb_renderer_fatal("Retained draw count changed.");
+        retained_draw_ = &retained_replay_->draws[retained_at_++];
+        if (!retained_draw_->assembled) { st_.noasm++; return; }
+        retained_draw_->Restore(asm_);
+    } else {
+        if (retaining_) {
+            retaining_->draws.emplace_back();
+            retained_draw_ = &retaining_->draws.back();
+            retained_draw_->compact = ngb_pc_setting(41);
+            retained_draw_->shaped = ngb_pc_setting(42);
+            retained_draw_->quick_frozen = ngb_quick_frozen();
+            retained_draw_->glow = gpu::GlowMode();
+            retained_draw_->footprint = gpu::GlowFootprint();
+            retained_draw_->aspect = gpu::SparkAspect();
+        }
+        if (!Assemble(s, prim, start, count, indices, asm_)) { st_.noasm++; return; }
+        if (retained_draw_) {
+            retained_draw_->Capture(asm_);
+            // Canonical and replay consume the same immutable bytes, even if
+            // the guest writes the original range before this draw uploads it.
+            retained_draw_->Restore(asm_);
+        }
+    }
+#else
     if (!Assemble(s, prim, start, count, indices, asm_)) { st_.noasm++; return; }
+#endif
     ClassifyGlowTarget(s,asm_,count);
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.zs.header && s.rs[kRsZEnable] | s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
@@ -3428,7 +3817,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     VkImageView views[4];
     bool from_target[4];
     draw_rt_ = rt;
-    for (int i = 0; i < 4; i++) views[i] = BindTexture(s, i, info[i], from_target[i]);
+    for (int i = 0; i < 4; i++) {
+#ifdef NGB_VR
+        if (retained_draw_) views[i] = BindRetainedTexture(s, i, info[i], from_target[i]);
+        else
+#endif
+        views[i] = BindTexture(s, i, info[i], from_target[i]);
+    }
     draw_rt_ = nullptr;
     if (glow_stage_==1 && GlowCorrected() && views[0]) {
         // Corrected glow: the game's first blur reads its bright pass (256x256, drawn at the render scale) through four
@@ -3525,7 +3920,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                          t[kTssMinFilter], t[kTssMipFilter], t[kTssMaxMipLevel], t[kTssMipLodBias], t[kTssAddressU], t[kTssAddressV]);
         }
     }
-    if (bumpcheck_ && (info[0].flags & kTexSigned) && bump_key_) {   // the water's ripple map, as the shader is about to read it
+    if (!RetainedReplay() && bumpcheck_ && (info[0].flags & kTexSigned) && bump_key_) {   // the water's ripple map, as the shader is about to read it
         auto bit = textures_.find(bump_key_);
         if (bit != textures_.end()) {
             if (bit->second.img.view != views[0])
@@ -3712,7 +4107,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                     float scale = rt ? float(rt->img.w) / float(std::max<uint32_t>(rt->gw, 1)) : 1.0f;
                     pull_slope = -SectionSlope() * std::max(scale, 1.0f);
                     pull_steps = -SectionPull();
-                    section_pulled_++;
+                    if (!RetainedReplay()) section_pulled_++;
                 }
             }
         }
@@ -3792,6 +4187,17 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         plain.has_ds &= ~kDsDynamicBias;
         if ((pipe = Pipeline(plain))) k = plain;
     }
+#ifdef NGB_VR
+    if (retained_draw_) {
+        if (retained_replay_) {
+            pipe = retained_draw_->pipeline;
+            k = retained_draw_->pipeline_key;
+        } else {
+            retained_draw_->pipeline = pipe;
+            retained_draw_->pipeline_key = k;
+        }
+    }
+#endif
     async_now_ = false;
     if (!pipe) {
         st_.nopipe++;
@@ -3812,7 +4218,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // (the menu still open now -- the frame after it closes is not blurred; and into the target presented)
     if (!blur_all && qk_.frozen && !quick_blurred_ && rt && rt->gw >= 640 &&
         (s.rt.data == fronts_[0] || s.rt.data == fronts_[1] || s.rt.data == fronts_[2] || s.rt.data == fronts_[3]) &&
-        last3d_prev_ && st_.drawn >= last3d_prev_ && ngb_quick_frozen()) {
+        last3d_prev_ && st_.drawn >= last3d_prev_ && RetainedSetting(-1)) {
         EndRendering();
         QuickMenuBackground(rt->img);
         if (rt->samples > 1) rt->ms_stale = true;
@@ -4012,7 +4418,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                     pic_tex_ = s.textures[0];
                     if (x0 <= pic_x1_ + 1 && pic_x1_ >= w - 4) {
                         threed_ = 0;
-                        ngb_frame_3d_draws = 0;
+                        if (!RetainedReplay()) ngb_frame_3d_draws = 0;
                     }
                 }
             }
@@ -4028,7 +4434,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             // from its second frame on, whose own pieces would then be known the frame after)
             const bool keep_box = play3d;
             const bool live = !ScreenFrame(threed_);
-            const bool compact = ngb_pc_setting(41) && play3d;
+            const bool compact = RetainedSetting(41) && play3d;
             // (before the frame's 3D, only the same quad as a piece of the HUD of the frame before -- the karma window's
             // figures; never a 2D screen's first frame, a chapter's card where the window was)
             auto same_quad = [&] {
@@ -4049,8 +4455,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             if (play3d) play_present_ = presents_;
             const bool p_near = presents_ - play_present_ <= 4;
             static const bool p_env = std::getenv("NGB_HUD_FIXED") != nullptr;
-            const bool p_shaped = (p_env || ngb_pc_setting(42)) && live && p_near;
-            const float p_small = ngb_pc_setting(41) && live && p_near ? 0.8f : 1.0f;
+            const bool p_shaped = (p_env || RetainedSetting(42)) && live && p_near;
+            const float p_small = RetainedSetting(41) && live && p_near ? 0.8f : 1.0f;
             auto prompt_ok = [&] {
                 return hud_bottom_ && live && p_near &&
                        (hud_piece() || hud_known_ || (threed_ >= 30 && !last3d_prev_));   // (last: a load's first frame)
@@ -4079,7 +4485,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 static const bool hud_env = std::getenv("NGB_HUD_FIXED") != nullptr;
                 // (in play only, as Compact: the first frame of a 2D screen, Game Over or a chapter's card, before it is
                 // known as one, is not narrowed where the HUD was -- hud_piece)
-                const bool shaped = (hud_env || ngb_pc_setting(42)) && play3d;
+                const bool shaped = (hud_env || RetainedSetting(42)) && play3d;
                 // (their own shape is 3:2, not 4:3: the HUD's art was drawn in square pixels on the 720 x 480 screen --
                 // the ninpo orb 21 x 22 there, a circle -- and the console's 4:3 TV narrowed it; 1.125 times k, #266)
                 const float ks = std::min(1.0f, k * 1.125f);
@@ -4289,22 +4695,22 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             }
         }
     }
-    if (rt && rt->gw >= 640) ngb_frame_draws++;
+    if (!RetainedReplay() && rt && rt->gw >= 640) ngb_frame_draws++;
     if (pk_.screen & 4) play_seen_ = true;
     if (!a.pretransformed && rt && rt->gw < 640) offscreen3d_++;
     if (!a.pretransformed && rt && rt->gw >= 640) {
         static const bool viewlog = std::getenv("NGB_D3D_VIEWLOG") != nullptr;   // debugging: the camera's direction
-        if (viewlog) {   // the view matrix's third column: where the camera looks, in the world
+        if (!RetainedReplay() && viewlog) {   // the view matrix's third column: where the camera looks, in the world
             const float* v = s.transforms[2].data();
             view_yaw_ = std::atan2(v[2], v[10]) * 57.2958f;
             view_pitch_ = std::asin(std::clamp(v[6], -1.0f, 1.0f)) * 57.2958f;
             view_seen_ = true;
         }
         threed_++;
-        ngb_frame_3d_draws++;
+        if (!RetainedReplay()) ngb_frame_3d_draws++;
         last3d_now_ = st_.drawn;
     }
-    if (int(presents_) == g_step_frame && !dump_dir_.empty() && !prog && !a.pretransformed) {
+    if (!RetainedReplay() && int(presents_) == g_step_frame && !dump_dir_.empty() && !prog && !a.pretransformed) {
         // the stepped frame (NGB_D3D_STEP): each fixed-function draw's matrices and raw positions, to compare two
         // meshes' depths the console's way and this renderer's (dump_dir/vertices.txt)
         static FILE* vf = nullptr;
@@ -4410,7 +4816,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         uint32_t n = ++id_count_;
         c.qsnap[2] = -1.0f;
         c.qsnap[3] = float(n);
-        {
+        if (!RetainedReplay()) {
             if (id_file_frame_ != presents_ + 1) {
                 if (id_file_) std::fclose(id_file_);
                 id_file_ = std::fopen((dump_dir_ + "/ids_" + std::to_string(presents_ + 1) + ".txt").c_str(), "w");
@@ -4576,6 +4982,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (visq != ~0u) d_.vkCmdEndQuery(cmd_, vis_pool_[slot_], visq);
     if (rt && ContinuousGlowEnabled()) ApplyContinuousGlow(s,a,count,*rt,c);
     // NGB_D3D_STEP=frame,every: the target after every so many draws of that frame
+    if (RetainedReplay()) return;   // canonical trace and step captures belong to canonical draws
     static int step_every = -1;
     if (step_every == -1) {
         step_every = 25;
@@ -4639,13 +5046,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                      Bits(s.rs[kRsPointSizeMin]), Bits(s.rs[kRsPointSizeMax]), prim == 1 ? 1u : 0u,
                      Bits(s.rs[kRsPointScaleA]), Bits(s.rs[kRsPointScaleB]), Bits(s.rs[kRsPointScaleC]), a.regs, g_draw_stack_n>0?g_draw_stack[0]:0, g_draw_stack_n>1?g_draw_stack[1]:0, g_draw_stack_n>2?g_draw_stack[2]:0, g_draw_stack_n>3?g_draw_stack[3]:0);
     }
-    if (int(presents_) == g_step_frame)
+    if (!RetainedReplay() && int(presents_) == g_step_frame)
         std::fprintf(stderr, "[STEP] %u prim %u count %u pre %d prog %d ps %08X blend %u %X %X op %X wmask %X zen %u "
                      "zw %u zf %X sten %u cull %X front %X tex %08X %08X rt %08X ds %08X idx %u\n", st_.drawn, prim, count,
                      a.pretransformed, prog, s.ps ? s.ps->handle : 0, k.blend, k.src, k.dst, k.op, k.wmask, k.zen,
                      k.zwrite, k.zfunc, k.sten, s.rs[kRsCullMode], s.rs[kRsFrontFace], s.textures[0], s.textures[1],
                      s.rt.data, ds ? s.zs.data : 0, a.index_count);
-    if (int(presents_) == g_step_frame) {
+    if (!RetainedReplay() && int(presents_) == g_step_frame) {
         TextureDesc d0;
         bool h0 = s.textures[0] && Describe(s.textures[0], d0);
         if (h0 && !dump_dir_.empty() && st_.drawn <= 40 && !from_target[0]) {
@@ -4705,7 +5112,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             }
         std::fprintf(stderr, "\n");
     }
-    if (int(presents_) == g_step_frame && step_every > 0 && !dump_dir_.empty() && rt && (st_.drawn % step_every) == 0) {
+    if (!RetainedReplay() && int(presents_) == g_step_frame && step_every > 0 && !dump_dir_.empty() && rt && (st_.drawn % step_every) == 0) {
         char name[64];
         std::snprintf(name, sizeof(name), "step_%05u_%04u_%08X", presents_, st_.drawn, s.rt.data);
         Dump(*rt, name);
@@ -5243,6 +5650,9 @@ void VulkanBackend::TraceFrame(Target& t) {
 }
 
 void VulkanBackend::Present(const Surface& front) {
+#ifdef NGB_VR
+    if (retained_replay_) { RetainedPresent(front); return; }
+#endif
     if (!pk_given_) {
         static const State none;
         CapturePeek(none, pk_);
