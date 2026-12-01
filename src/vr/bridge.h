@@ -10,6 +10,8 @@ namespace ngb::vr
         int64_t predictedDisplayTimeNs = 0;
         int64_t predictedDisplayPeriodNs = 0;
         bool shouldRender = false;
+        // Round 6: the monotonic clock when the wait returned (0 unknown).
+        int64_t waitedMonotonicNs = 0;
     };
 
     struct Pose
@@ -90,6 +92,36 @@ namespace ngb::vr
     // shifted so whatever is the convergence distance away sits on the screen.
     bool makeCinemaEye(const NativeCamera &native, uint32_t eye, float halfSeparationUnits,
                        float convergenceUnits, NativeCamera &out) noexcept;
+
+    // Round 6. Predicted-time presentation. The game's frames carry the
+    // monotonic time of the vblank they were made in; each display frame shows
+    // the game as it was a delay before its predicted display time.
+    struct PresentClock
+    {
+        int64_t leadNs = 0;             // display time minus the monotonic clock at the wait, steadiest seen
+        int64_t delayNs = 33'000'000;   // how far behind the display the game is sampled
+        // Round 6: when each new frame first became available after its vblank,
+        // plus its spacing from the one before, over the last 180 frames.
+        std::array<int64_t, 180> needs{};
+        std::size_t needCount = 0, needAt = 0;
+        int64_t lastNewestNs = 0, periodNs = 0;
+        bool started = false;
+        // The game time (monotonic ns) to show at this display frame.
+        int64_t sample(const FrameTiming &timing) noexcept;
+        // After each pick: where the newest retained frame stood. The delay
+        // grows quickly when the newest frame came late, and shrinks slowly.
+        void observe(int64_t sampleNs, int64_t newestNs) noexcept;
+    };
+    enum class PickReason : uint8_t { None, Blend, Newest, Oldest, Equal };
+    struct PresentPick
+    {
+        int older = -1, newer = -1;   // indices into the stamps; older -1 for a single frame
+        float fraction = 1;           // 0 the older frame, 1 the newer
+        PickReason reason = PickReason::None;
+    };
+    // Stamps oldest first. Never extrapolates: past the newest it shows the
+    // newest, before the oldest the oldest.
+    PresentPick pickPresent(const int64_t *stampsNs, std::size_t count, int64_t sampleNs) noexcept;
 
     class XrInterface
     {

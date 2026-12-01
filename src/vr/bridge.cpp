@@ -132,6 +132,76 @@ namespace ngb::vr
         }
     }
 
+    int64_t PresentClock::sample(const FrameTiming &timing) noexcept
+    {
+        // Display and monotonic clocks advance together; their offset is the
+        // runtime's lead plus how late the wait returned. The earliest return
+        // is the steadiest, so keep the largest offset, let it drift slowly.
+        periodNs = timing.predictedDisplayPeriodNs;
+        if (timing.waitedMonotonicNs) {
+            const int64_t lead = timing.predictedDisplayTimeNs - timing.waitedMonotonicNs;
+            leadNs = started ? std::max(lead, leadNs - 20'000) : lead;
+            started = true;
+        }
+        return timing.predictedDisplayTimeNs - leadNs - delayNs;
+    }
+
+    void PresentClock::observe(int64_t sampleNs, int64_t newestNs) noexcept
+    {
+        constexpr int64_t margin = 3'000'000, least = 8'000'000, most = 100'000'000, stall = 50'000'000;
+        if (newestNs != lastNewestNs) {
+            // A new frame: how late after its vblank it arrived, and how far it
+            // is from the frame before. The next frame needs both covered. A load
+            // or a hold is a stall, not lateness; it never raises the delay.
+            const int64_t late = sampleNs + delayNs - newestNs, spacing = newestNs - lastNewestNs;
+            if (lastNewestNs && late >= 0 && late < stall && spacing > 0 && spacing < stall) {
+                // It stays the newest until one display frame before the next
+                // frame is first seen, so that's what the delay must cover.
+                needs[needAt] = late + spacing - periodNs;
+                needAt = (needAt + 1) % needs.size();
+                needCount = std::min(needCount + 1, needs.size());
+            }
+            lastNewestNs = newestNs;
+        }
+        if (!needCount) return;
+        int64_t need = 0;
+        for (std::size_t i = 0; i < needCount; ++i) need = std::max(need, needs[i]);
+        const int64_t target = std::clamp(need + margin, least, most);
+        // At most 1 ms a frame up and 0.1 ms down (under 1% of the game's
+        // speed at 72 Hz), so the game's motion never jumps.
+        if (target > delayNs) delayNs = std::min(target, delayNs + 1'000'000);
+        else delayNs = std::max(target, delayNs - 100'000);
+    }
+
+    PresentPick pickPresent(const int64_t *stamps, std::size_t count, int64_t sample) noexcept
+    {
+        PresentPick pick;
+        if (!stamps || count == 0) return pick;
+        if (sample >= stamps[count - 1]) {
+            pick.newer = int(count - 1);
+            pick.reason = PickReason::Newest;
+            return pick;
+        }
+        if (sample < stamps[0]) {
+            pick.newer = 0;
+            pick.reason = PickReason::Oldest;
+            return pick;
+        }
+        std::size_t i = 1;
+        while (i < count && stamps[i] <= sample) ++i;
+        pick.older = int(i - 1);
+        pick.newer = int(i);
+        const int64_t span = stamps[i] - stamps[i - 1];
+        if (span <= 0) {
+            pick.older = -1;
+            pick.reason = PickReason::Equal;
+            return pick;
+        }
+        pick.fraction = std::clamp(float(double(sample - stamps[i - 1]) / double(span)), 0.0f, 1.0f);
+        pick.reason = PickReason::Blend;
+        return pick;
+    }
+
     int64_t predictDisplayTime(int64_t displayTimeNs, int64_t displayPeriodNs, uint32_t framesAhead) noexcept
     {
         if (displayPeriodNs <= 0 || framesAhead == 0)

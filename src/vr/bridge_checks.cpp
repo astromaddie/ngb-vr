@@ -37,6 +37,73 @@ namespace
         return {r[0], r[1], r[2]};
     }
 
+    // Round 6. A 60 Hz game shown at a 72 or 90 Hz display: the sampled game
+    // time steps evenly, picks blend two frames, and nothing extrapolates.
+    void checkPresentation(int64_t display_ns, const char *label)
+    {
+        using ngb::vr::PickReason;
+        const int64_t game_ns = 16'683'333, lead = 31'000'000;
+        ngb::vr::PresentClock clock;
+        std::vector<int64_t> stamps, sealed;
+        for (int k = 0; k < 2000; ++k) {
+            stamps.push_back(1'000'000'000 + int64_t(k) * game_ns);
+            // Each frame is ready 6 to 20 ms after its vblank, unevenly.
+            sealed.push_back(stamps.back() + 6'000'000 + int64_t((k * 7919) % 14) * 1'000'000);
+        }
+        int blends = 0, others = 0, backwards = 0;
+        double step_min = 1e30, step_max = 0, old_min = 1e30, old_max = 0;
+        int64_t previous = 0, previous_old = 0;
+        for (int f = 0; f < 1800; ++f) {
+            const int64_t waited = 1'100'000'000 + int64_t(f) * display_ns + int64_t((f * 31) % 3) * 400'000;
+            ngb::vr::FrameTiming timing;
+            timing.predictedDisplayTimeNs = 1'100'000'000 + int64_t(f) * display_ns + lead;
+            timing.predictedDisplayPeriodNs = display_ns;
+            timing.waitedMonotonicNs = waited;
+            // The renderer keeps the three newest sealed frames.
+            std::vector<int64_t> kept;
+            for (size_t k = 0; k < stamps.size(); ++k) if (sealed[k] <= waited) kept.push_back(stamps[k]);
+            if (kept.size() > 3) kept.erase(kept.begin(), kept.end() - 3);
+            const int64_t sample = clock.sample(timing);
+            const auto pick = ngb::vr::pickPresent(kept.data(), kept.size(), sample);
+            clock.observe(sample, kept.back());
+            if (f < 300) { previous = sample; previous_old = kept.back(); continue; }
+            if (pick.reason == PickReason::Blend) ++blends; else ++others;
+            const double shown = pick.reason == PickReason::Blend ?
+                double(kept[size_t(pick.older)]) + pick.fraction * double(kept[size_t(pick.newer)] - kept[size_t(pick.older)]) :
+                double(kept[size_t(pick.newer)]);
+            const double step = double(sample - previous), old_step = double(kept.back() - previous_old);
+            backwards += shown < double(previous) - 1;
+            step_min = std::min(step_min, step); step_max = std::max(step_max, step);
+            old_min = std::min(old_min, old_step); old_max = std::max(old_max, old_step);
+            previous = sample;
+            previous_old = kept.back();
+        }
+        char name[160];
+        std::snprintf(name, sizeof name, "%s: every settled display frame blends two game frames (%d of %d)", label, blends, blends + others);
+        check(others == 0, name);
+        std::snprintf(name, sizeof name, "%s: the shown game time steps evenly (%.3f..%.3f ms)", label, step_min / 1e6, step_max / 1e6);
+        check(step_min > display_ns - 1'100'000 && step_max < display_ns + 1'100'000, name);
+        std::snprintf(name, sizeof name, "%s: newest-frame presentation repeats frames (%.3f..%.3f ms)", label, old_min / 1e6, old_max / 1e6);
+        check(old_min == 0 && old_max >= game_ns, name);
+        check(backwards == 0, "the shown game time never goes back");
+        check(clock.delayNs > 20'000'000 && clock.delayNs < 45'000'000, "the delay settles near the newest frame's lateness");
+
+        const int64_t three[] = {100, 200, 300};
+        auto pick = ngb::vr::pickPresent(three, 3, 250);
+        check(pick.reason == PickReason::Blend && pick.older == 1 && pick.newer == 2 && near(pick.fraction, 0.5f), "a sample between two frames blends them");
+        pick = ngb::vr::pickPresent(three, 3, 400);
+        check(pick.reason == PickReason::Newest && pick.newer == 2 && pick.older < 0 && pick.fraction == 1, "past the newest frame shows it, never extrapolates");
+        pick = ngb::vr::pickPresent(three, 3, 50);
+        check(pick.reason == PickReason::Oldest && pick.newer == 0 && pick.older < 0, "before the oldest frame shows it");
+        const int64_t same[] = {100, 200, 200, 300};
+        pick = ngb::vr::pickPresent(same, 4, 200);
+        check(pick.reason == PickReason::Blend && pick.newer == 3 && pick.fraction == 0, "a stamp shared by two frames picks the later span");
+        const int64_t flat[] = {100, 100};
+        pick = ngb::vr::pickPresent(flat, 2, 100);
+        check(pick.reason == PickReason::Newest && pick.newer == 1, "two frames of one vblank show the newer");
+        check(ngb::vr::pickPresent(nullptr, 0, 0).reason == PickReason::None, "no frames, no pick");
+    }
+
     void checkHudPlacement()
     {
         auto axis = [](float x, float y, float z, float degrees) {
@@ -387,6 +454,8 @@ namespace
 int main()
 {
     checkCinema();
+    checkPresentation(13'888'889, "72 Hz");
+    checkPresentation(11'111'111, "90 Hz");
     checkTiming();
     checkMatrices();
     checkNativeCamera();

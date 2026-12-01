@@ -34,7 +34,9 @@ struct HudPlan {
     float fade = 0;
     bool fadeWhite = false;
 };
-using HudQuery = HudPlan (*)(void*);
+// Called once per display frame, before any of its targets, with its timing:
+// the renderer picks the retained frames it shows here (round 6).
+using HudQuery = HudPlan (*)(void*, const FrameTiming&);
 bool attach(VkInstance, VkPhysicalDevice, VkDevice, uint32_t queueFamily, PFN_vkGetInstanceProcAddr);
 void setWake(void (*wake)(void*), void*);
 bool framePending();

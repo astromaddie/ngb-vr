@@ -775,6 +775,13 @@ public:
     bool RetainQueryActive() const override { return vis_on_; }
     uint32_t RetainQueryId() const override { return vis_on_ ? vis_test_ : 0; }
     void RetainExtra(const State&, uint32_t, uint32_t, const uint8_t*, const VrBounds&) override;
+    void RetainShowCamera(const ngb::vr::NativeCamera* camera) override {
+        show_camera_on_ = camera != nullptr;
+        if (camera) show_camera_ = *camera;
+    }
+    void RetainVertices(const uint8_t* base, const uint8_t* bytes, size_t size) override {
+        vertex_base_ = base; vertex_bytes_ = bytes; vertex_size_ = size;
+    }
 #endif
     ~VulkanBackend() override;
     bool Init(uint32_t width, uint32_t height) override;
@@ -875,6 +882,13 @@ private:
     void CaptureEyeDraw(const State&, Target*, Target*);
     ngb::vr::NativeCamera draw_eye_camera_, last_native_camera_;
     bool draw_eye_camera_valid_ = false, eye_camera_cached_ = false;
+    // Round 6: the interpolated main camera for this replay, and a CPU-moved
+    // mesh's vertices part of the way for the next draw.
+    ngb::vr::NativeCamera show_camera_;
+    bool show_camera_on_ = false;
+    const uint8_t *vertex_base_ = nullptr, *vertex_bytes_ = nullptr;
+    size_t vertex_size_ = 0;
+    uint64_t vertex_swapped_ = 0, vertex_missed_ = 0;
     uint8_t draw_eye_scene_coords_ = 0;
     uint32_t eye_submission_serial_ = 0;
     std::vector<std::shared_ptr<char>> eye_pins_[2];
@@ -3818,6 +3832,20 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         if (retained_draw_->extra && (retained_draw_->omission || !eye_frame_ || eye_frame_->diagnosticIdentity || extra_hidden_)) return;
         if (!retained_draw_->assembled) { st_.noasm++; return; }
         retained_draw_->Restore(asm_);
+        if (vertex_bytes_) {
+            // Round 6: the stream read from the CPU-moved buffer takes the
+            // interpolated bytes; the other streams and the indices stay.
+            bool swapped = false;
+            for (size_t i = 0; i < asm_.buffer_count; ++i) {
+                if (!retained_draw_->guest_ranges[i] || !asm_.buffers[i].src) continue;
+                const auto* host = reinterpret_cast<const uint8_t*>(uintptr_t(g_xbox_mem_offset) + retained_draw_->guest_ranges[i]);
+                if (host >= vertex_base_ && host + asm_.buffers[i].bytes <= vertex_base_ + vertex_size_) {
+                    asm_.buffers[i].src = vertex_bytes_ + (host - vertex_base_);
+                    swapped = true;
+                }
+            }
+            ++(swapped ? vertex_swapped_ : vertex_missed_);
+        }
         if (eye_frame_ && !PrepareEyeDraw(*retained_draw_)) return;
     } else {
         if (retaining_) {

@@ -422,6 +422,8 @@ void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
     for (const auto& draw : frame.draws)
         frame.camera_hash = Hash(&draw.native, sizeof draw.native, frame.camera_hash);
     ClassifyHud(frame);
+    frame.camera_view = frame.camera.view;
+    frame.camera_projection = frame.camera.projection;
     // Round 8: how the headset presents this frame, from the producer's own
     // state as the frame was drawn (QuickPeek) and what the frame holds.
     frame.producer = qk_.vr_scene;
@@ -627,6 +629,9 @@ void VulkanBackend::RetainReplayEnd() {
             std::fprintf(stderr, "[xr] gpu_pair samples=%llu mean_ms=%.3f max_ms=%.3f\n",
                 (unsigned long long)eye_gpu_samples_, eye_gpu_sum_ / 1e6 / eye_gpu_samples_, eye_gpu_peak_ / 1e6);
             eye_gpu_sum_ = eye_gpu_peak_ = eye_gpu_samples_ = 0;
+            std::fprintf(stderr, "[xr-interp] cpu_moved_meshes lerped=%llu not_found=%llu\n",
+                (unsigned long long)vertex_swapped_, (unsigned long long)vertex_missed_);
+            vertex_swapped_ = vertex_missed_ = 0;
         }
     }
     if (eye_frame_ && ++eye_count_ % 120 < 2) {
