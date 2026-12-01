@@ -114,3 +114,5 @@ cmake -S tools/vr -B build/vr-host-checks
 cmake --build build/vr-host-checks
 ctest --test-dir build/vr-host-checks --output-on-failure
 ```
+
+On 2026-12-01 the host checks passed 1/1 and the AArch64 package passed ELF validation. Steam installed the probe as a separate title, app ID `2191671308`, but logged its process added and removed at 22:25:19 JST. The expected application journal had no probe lines, so I couldn't confirm an OpenXR session or measure the runtime eye and timing values. I stopped at that gate, and the Frame probe remains unverified.

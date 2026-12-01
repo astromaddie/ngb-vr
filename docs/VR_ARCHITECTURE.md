@@ -56,6 +56,12 @@ When the session loses focus, the probe stops syncing controller actions; OpenXR
 
 Per-frame logs include predicted display time, period and derived rate, `shouldRender`, application-side frame duration, both eye positions and orientations, all four FOV angles, and a running miss estimate. The estimate counts skipped periods when consecutive predicted display times jump; it is not SteamVR's compositor reprojection count. Startup logs include runtime and system, Vulkan device, view recommendations and maxima, selected format, supported refresh rates and the active rate when `XR_FB_display_refresh_rate` is available. The display period remains the rate source for every frame.
 
+## Verification Record
+
+On 2026-12-01 I ran the host checks on commit `b86f57e`; CTest passed 1/1. The Frame package built for AArch64, passed the ELF checks, and carried clean source metadata. I compared the flat Frame compile database with the parent commit: both had 162 translation units, and the compiler arguments matched with `NGB_VR=OFF` after normalizing source/build paths and object output paths.
+
+I installed the package as its own Steam title, app ID `2191671308`. Steam logged its process added and removed at 22:25:19 JST. The expected application journal had no probe lines, so I couldn't confirm session creation or measure eye size, format, refresh, display timing, poses, FOVs, missed frames, or session shutdown. I stopped at that gate. No eye images were captured, and the Frame runtime result remains unverified.
+
 ## Current Renderer Inventory
 
 These source facts come from the renderer and the source review that planned this work. Game-specific coverage still needs the disc-derived build.
