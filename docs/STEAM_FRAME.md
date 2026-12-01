@@ -70,9 +70,31 @@ tools/steam_frame/frame.sh stop      # only our own NinjaGaidenBlack
 tools/steam_frame/frame.sh release
 ```
 
+For an unattended run, write `~/.local/share/NGBFrame/diag.env` before `start`. The launcher sources it once and deletes it, so the next launch from the library is a normal one. What I use:
+
+```sh
+export NGB_NO_SETTINGS=1                                   # straight into the game
+export NV2A_FPS_LOG=$HOME/.local/share/NGBFrame/fps.log    # [FPS] lines twice a second
+export NV2A_CAPTURE=$HOME/.local/share/NGBFrame/cap/c      # a PPM every NV2A_CAPTURE_EVERY presents
+export NV2A_CAPTURE_EVERY=300
+export RECOMP_PAD_HOST=$HOME/.local/share/NGBFrame/pad.txt # append pad lines to drive it (AGENTS.md)
+export NGB_D3D_STATS=1                                     # GPU time per frame in run.log
+export NGB_FRAME_SECONDS=300                               # the run ends itself
+```
+
+`RECOMP_PAD_HOST` is the runtime's own virtual SDL pad, so no uinput device is needed.
+
+## On the Frame, 2026-12-01
+
+The pipeline on the USA disc (title `5443000D`, `default.xbe` md5 `5544bbbe3f717c49b9428c6a84ef151c`) took 201 s in WSL, unpacking included: 6.0 GB of game files and 89 MB of generated C in 51 files. The package build after it took 110 s and the binary is 30 MB. `xboxrecomp/tools/xiso` doesn't read a .7z, so I pulled the .iso out first (Windows' own `tar.exe` reads 7z). WSL's Python had no pip or venv, so I made the venv with `--without-pip` and unpacked the capstone wheel from PyPI into it; the pipeline then skips its pip step.
+
+The game's installer unpacked the 6.3 GB ISO on the Frame at first launch with no prompt, in about 15 s. Flat under Steam Linux Runtime 4, it ran the warnings, the boot movie, the title and the attract demo at 60 fps, with the movie at its own 30. Of 579 half-second windows, 500 were at 60 fps; the worst frame in each window had a median of 19.3 ms, 95th percentile 34.4 ms, and the 433 ms one was the first window after start. The Direct3D renderer's GPU time per frame was 0.2 ms on the title and 1.5 to 2.7 ms in the attract demo, with no waits for the GPU.
+
+A second run drove the pad through New Game, the prologue and the Book of the Fiends into Chapter 1 and walked Ryu up the path by the waterfall. Those 85 s of play held 60 fps in 166 of 170 windows (the rest 58 to 61), worst frame per window median 18.8 ms, 95th percentile 21.6 ms, max 56 ms, and 1.0 to 1.35 ms of GPU per frame. The Book of the Fiends screen runs at 30, as it does on the Xbox.
+
+Turnip (Mesa 27.0.0-devel, Adreno 750, Vulkan 1.4.363) has everything both renderers ask for, the NV2A ones included (`geometryShader`, `depthClamp`, `occlusionQueryPrecise`, `shaderClipDistance`, BC textures, push descriptors, custom border colours, dynamic rendering, synchronization2). The Frame's kernel (7.2.0) uses 4 KiB pages.
+
 ## What's left
 
-- Run the pipeline on the disc and build the real game binary.
-- Check the renderer's Vulkan device on the Frame's Turnip: the extensions and features `xboxrecomp/src/nv2a_vk/xemu/pgraph/vk/instance.c` and `src/d3d/vk/backend.cpp` ask for.
-- The page size. The runtime asks the system for it (`sysconf`), and Android 15 devices and the Mac already run it on 16 KiB pages, but nothing has run on the Frame's kernel yet.
 - Controller bindings for the Frame's controllers, then VR.
+- The arcade programs (NinjaTrilogy, NinjaTomoe) aren't in the package yet: run `tools/pipeline_trilogy.sh` and `tools/pipeline_trilogy.sh tomoe`, then build and ship them beside the game.

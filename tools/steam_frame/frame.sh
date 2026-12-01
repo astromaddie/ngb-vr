@@ -25,7 +25,8 @@ remote() { ssh -n -o ConnectTimeout=10 "$host" "$@"; }
 
 claim() {
     local result status
-    status="$("$lock" status)"
+    # status exits 3 when the Frame doesn't answer: say so instead of stopping silently under set -e
+    status="$("$lock" status)" || { printf '%s\n' "$status" >&2; exit 1; }
     printf '%s\n' "$status"
     [[ -n "$purpose" ]] || {
         echo "Set FRAME_PURPOSE to include your messageable session name." >&2
@@ -43,7 +44,7 @@ claim() {
 
 ours() {
     local status
-    status="$("$lock" status)"
+    status="$("$lock" status)" || true
     case "$status" in
         "HELD by $me for"*) ;;
         *) echo "The Frame is not booked by $me: $status" >&2; exit 1 ;;
@@ -79,6 +80,8 @@ install)
     claim 15
     trap '"$lock" release "$me"' EXIT INT TERM
     guard
+    running="$(remote "pgrep -f '^$binary' || true")"
+    [[ -z "$running" ]] || { echo "Ninja Gaiden Black is running; stop it before installing over it: $running" >&2; exit 1; }
     rsync -a --delete "$package/" "$host:$dir/"
     if ! appid >/dev/null 2>&1; then
         parms="{\"gameid\":\"$title\",\"directory\":\"$dir\",\"force_appid\":\"\",\"argv\":[\"LAUNCH-STEAM-FRAME.sh\"],\"env\":{},\"settings\":{\"steam_play\":\"0\",\"compat_tool\":\"SteamLinuxRuntime_4-arm64\"},\"lepton_args\":\"\"}"

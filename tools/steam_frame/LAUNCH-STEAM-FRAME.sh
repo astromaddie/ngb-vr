@@ -16,6 +16,14 @@ export NGB_CONFIG_DIR="$state"
 export NV2A_SHADER_CACHE="$state/shaders"
 export NGB_NO_ICON=1
 
+# One-shot diagnostics for an unattended run (fps log, captures, a scripted
+# pad through RECOMP_PAD_HOST): read once, then deleted, so the next launch
+# from the library is a normal one. NGB_FRAME_SECONDS stops that run on its own.
+if [ -f "$state/diag.env" ]; then
+    . "$state/diag.env"
+    rm -f "$state/diag.env"
+fi
+
 set --
 if [ ! -f "$state/game/default.xbe" ] && [ ! -f "$here/game/default.xbe" ]; then
     disc="${NGB_FRAME_DISC:-}"
@@ -44,4 +52,7 @@ if [ ! -f "$state/game/default.xbe" ] && [ ! -f "$here/game/default.xbe" ]; then
 fi
 
 cd "$here"
+if [ -n "${NGB_FRAME_SECONDS:-}" ]; then
+    exec timeout -k 10 "$NGB_FRAME_SECONDS" "$here/NinjaGaidenBlack" "$@" > "$log" 2>&1
+fi
 exec "$here/NinjaGaidenBlack" "$@" > "$log" 2>&1
