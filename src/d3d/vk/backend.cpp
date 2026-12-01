@@ -760,9 +760,13 @@ public:
     void RetainDiscard(std::unique_ptr<RetainedFrame>) override;
     void RetainEye(const ngb::vr::FrameContext* frame, const ngb::vr::EyeTarget* target) override {
         eye_frame_ = frame; eye_target_ = target;
+        static const char* hide=std::getenv("NGB_VR_VISIBILITY_HIDE_FILE");
+        extra_hidden_=false;
+        if (frame && hide) if (FILE* f=std::fopen(hide,"r")) { extra_hidden_=true; std::fclose(f); }
     }
     bool RetainQueryActive() const override { return vis_on_; }
     uint32_t RetainQueryId() const override { return vis_on_ ? vis_test_ : 0; }
+    void RetainExtra(const State&, uint32_t, uint32_t, const uint8_t*, const VrBounds&) override;
 #endif
     ~VulkanBackend() override;
     bool Init(uint32_t width, uint32_t height) override;
@@ -846,6 +850,7 @@ private:
     Retained* retaining_ = nullptr;
     Retained* retained_replay_ = nullptr;
     RetainedDraw* retained_draw_ = nullptr;
+    bool extra_hidden_=false;
     size_t retained_at_ = 0;
     const ngb::vr::FrameContext* eye_frame_ = nullptr;
     const ngb::vr::EyeTarget* eye_target_ = nullptr;
@@ -3774,6 +3779,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (retained_replay_) {
         if (retained_at_ >= retained_replay_->draws.size()) ngb_renderer_fatal("Retained draw count changed.");
         retained_draw_ = &retained_replay_->draws[retained_at_++];
+        if (retained_draw_->extra && (retained_draw_->omission || !eye_frame_ || eye_frame_->diagnosticIdentity || extra_hidden_)) return;
         if (!retained_draw_->assembled) { st_.noasm++; return; }
         retained_draw_->Restore(asm_);
         if (eye_frame_ && !PrepareEyeDraw(*retained_draw_)) return;
@@ -3927,7 +3933,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 #ifdef NGB_VR
     // A new eye variant has no canonical fallback. Compile it before submitting
     // this eye instead of leaving its geometry out for one display frame.
-    if (eye_program) async_now_ = false;
+    if (eye_program || (retained_draw_ && retained_draw_->extra)) async_now_ = false;
 #endif
     VkShaderModule vmod = Module(vkey, [&] {
         std::string src = prog ? VertexProgramHlsl(s.vs->program, a.regs, a.decode)
@@ -4344,7 +4350,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
 #ifdef NGB_VR
     if (retained_draw_) {
-        if (retained_replay_ && !eye_program && !eye_pixel) {
+        if (retained_replay_ && !retained_draw_->extra && !eye_program && !eye_pixel) {
             pipe = retained_draw_->pipeline;
             k = retained_draw_->pipeline_key;
         } else if (!retained_replay_) {

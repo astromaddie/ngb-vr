@@ -921,11 +921,12 @@ public:
         if (!path || !desk_guard || !have_head_origin) return false;
         FILE* file = std::fopen(path, "r");
         if (!file) return false;
-        float yaw = 0, pitch = 0;
+        float yaw = 0, pitch = 0, fov_delta = 0;
         int identity = 0;
-        const int fields = std::fscanf(file, "%f %f %d", &yaw, &pitch, &identity);
+        const int fields = std::fscanf(file, "%f %f %d %f", &yaw, &pitch, &identity, &fov_delta);
         std::fclose(file);
-        if (fields != 3 || !std::isfinite(yaw) || !std::isfinite(pitch) || std::abs(yaw) > 60 || std::abs(pitch) > 60) return false;
+        if (fields < 3 || !std::isfinite(yaw) || !std::isfinite(pitch) || std::abs(yaw) > 180 || std::abs(pitch) > 60 ||
+            !std::isfinite(fov_delta) || std::abs(fov_delta)>0.1f) return false;
         diagnostic_identity = identity != 0;
         auto mul = [](const auto& a, const auto& b) {
             return std::array<float,4>{a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
@@ -942,14 +943,27 @@ public:
             ipd += d*d;
         }
         ipd = std::sqrt(ipd);
+        if (fields==4) {
+            // Capture-only regression: alternate a known FOV delta with a fixed
+            // pose/IPD, then redraw the live runtime views before release.
+            static const auto original=views;
+            static const float original_ipd=ipd;
+            ipd=original_ipd;
+            for (int i=0;i<2;++i) {
+                views.eyes[i].fov=original.eyes[i].fov;
+                const float delta=fov_delta*0.01745329252f;
+                views.eyes[i].fov.angleLeft-=delta; views.eyes[i].fov.angleRight+=delta;
+                views.eyes[i].fov.angleUp+=delta; views.eyes[i].fov.angleDown-=delta;
+            }
+        }
         const std::array<float,4> inverse{-rotation[0],-rotation[1],-rotation[2],rotation[3]};
         for (int i = 0; i < 2; ++i) {
             auto offset = mul(mul(rotation, std::array<float,4>{(i ? 0.5f : -0.5f)*ipd,0,0,0}), inverse);
             views.eyes[i].pose.orientation = rotation;
             for (int c = 0; c < 3; ++c) views.eyes[i].pose.positionMeters[c] = head_origin.positionMeters[c] + offset[c];
         }
-        std::fprintf(stderr, "[xr] capture-only pose yaw=%.1f pitch=%.1f identity=%d; live views redrawn before release\n",
-                     yaw, pitch, identity);
+        std::fprintf(stderr, "[xr] capture-only pose yaw=%.1f pitch=%.1f identity=%d fov_delta=%.4f; live views redrawn before release\n",
+                     yaw, pitch, identity,fov_delta);
         return true;
     }
     void service(ngb::vr::RenderEye callback, void* user) {

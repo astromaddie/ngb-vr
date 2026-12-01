@@ -51,6 +51,7 @@ struct RetainedFrame {
     virtual ~RetainedFrame() = default;
     bool check = false;
 };
+struct VrBounds { std::array<float,4> sphere{}, parent{}; };
 #endif
 
 class Backend {
@@ -65,6 +66,7 @@ public:
     virtual void RetainEye(const ngb::vr::FrameContext*, const ngb::vr::EyeTarget*) {}
     virtual bool RetainQueryActive() const { return false; }
     virtual uint32_t RetainQueryId() const { return 0; }
+    virtual void RetainExtra(const State&, uint32_t, uint32_t, const uint8_t*, const VrBounds&) {}
 #endif
     // the game's side of a call (Peek) and of a frame (QuickPeek), on the title's thread; and given back before
     // the call is drawn -- from then on the backend takes nothing itself

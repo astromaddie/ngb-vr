@@ -6,6 +6,25 @@
 
 namespace ngb::vr
 {
+    bool visibleSphere(const NativeCamera& camera, const std::array<float,4>& sphere) noexcept {
+        // D3D row-vector clip planes. A negative radius is the game's uncullable marker.
+        if (sphere[3]<0) return true;
+        std::array<float,16> vp{};
+        for (int r=0;r<4;++r) for (int c=0;c<4;++c) for (int k=0;k<4;++k)
+            vp[r*4+c]+=camera.view[r*4+k]*camera.projection[k*4+c];
+        for (int plane=0;plane<6;++plane) {
+            std::array<float,4> p{};
+            for (int r=0;r<4;++r) {
+                const float w=vp[r*4+3];
+                p[r]=plane==4 ? vp[r*4+2] : plane==5 ? w-vp[r*4+2] :
+                    w+(plane&1 ? -1.f : 1.f)*vp[r*4+plane/2];
+            }
+            const float d=p[0]*sphere[0]+p[1]*sphere[1]+p[2]*sphere[2]+p[3];
+            const float radius=sphere[3]*std::sqrt(p[0]*p[0]+p[1]*p[1]+p[2]*p[2]);
+            if (std::isfinite(d) && std::isfinite(radius) && d < -radius) return false;
+        }
+        return true;
+    }
     namespace
     {
         bool finite(float value) noexcept { return std::isfinite(value); }

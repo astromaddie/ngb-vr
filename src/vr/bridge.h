@@ -63,6 +63,7 @@ namespace ngb::vr
                        float worldUnitsPerMeter, NativeCamera &out) noexcept;
     bool makeClipCorrection(const NativeCamera &native, const NativeCamera &eye,
                             std::array<float, 16> &out) noexcept;
+    bool visibleSphere(const NativeCamera &camera, const std::array<float,4>& sphere) noexcept;
 
     class XrInterface
     {
