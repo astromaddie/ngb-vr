@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cmath>
@@ -21,6 +22,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace
@@ -1513,6 +1515,24 @@ namespace
 
 int main(int argc, char **argv)
 {
+    const char *logPath = std::getenv("NGB_VR_PROBE_LOG");
+    if (logPath == nullptr || logPath[0] == '\0')
+        logPath = "NGBFrameVRProbe.log";
+    FILE *log = std::fopen(logPath, "w");
+    if (log == nullptr)
+    {
+        std::fprintf(stderr, "[probe] can't open log %s: %s\n", logPath, std::strerror(errno));
+        return 2;
+    }
+    if (dup2(fileno(log), STDERR_FILENO) < 0)
+    {
+        std::fprintf(stderr, "[probe] can't redirect log %s: %s\n", logPath, std::strerror(errno));
+        std::fclose(log);
+        return 2;
+    }
+    std::fclose(log);
+    std::setvbuf(stderr, nullptr, _IOLBF, 0);
+
     double seconds = 30.0;
     if (!parseSeconds(argc, argv, seconds))
         return (argc > 1 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) ? 0 : 2;
