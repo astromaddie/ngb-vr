@@ -103,7 +103,7 @@ Turnip (Mesa 27.0.0-devel, Adreno 750, Vulkan 1.4.363) has everything both rende
 
 Updated 2026-12-01.
 
-`NGB_VR` is off by default and only works with the Steam Frame Vulkan build. It adds the renderer-facing `ngb_vr_bridge` target and the standalone `NGBFrameVRProbe`. The bridge has no generated-game includes, so the probe can be built before the disc is available. The game renderer is still mono at this point; later rounds will consume the bridge for stereo rendering.
+`NGB_VR` is off by default and only works with the Steam Frame Vulkan build. It adds the renderer-facing `ngb_vr_bridge` target and the standalone `NGBFrameVRProbe`. The bridge has no generated-game includes, so the probe can be built before the disc is available. The game also has a retained fixed-function stereo path through `ngb_vr_host`. It is packaged as the separate `NGBFrameVR` title.
 
 From WSL, build a probe package without the disc:
 
@@ -111,7 +111,7 @@ From WSL, build a probe package without the disc:
 NGB_FRAME_ZIG=/path/to/zig-0.16/zig tools/steam_frame/build.sh --vr-probe
 ```
 
-The package lands under `~/build/ngb-frame/package/NGBFrameVRProbe-<build-id>`. This path reuses the pinned OpenXR SDK 1.1.63 loader, builds it for AArch64 and includes it beside the probe. The loader is loaded only by the probe. The Frame runtime must offer `XR_KHR_vulkan_enable` and `XR_KHR_vulkan_enable2`; the first supplies the runtime's required Vulkan extension lists and the second creates the Vulkan device and session. `tools/steam_frame/build.sh --vr` enables `NGB_VR` for a Frame game build too; with generated game code present it packages the game, probe and loader together.
+The package lands under `~/build/ngb-frame/package/NGBFrameVRProbe-<build-id>`. This path reuses the pinned OpenXR SDK 1.1.63 loader, builds it for AArch64 and includes it beside the probe. The loader is used by the probe and VR game; the flat package has no loader dependency. The Frame runtime must offer `XR_KHR_vulkan_enable` and `XR_KHR_vulkan_enable2`; the first supplies the runtime's required Vulkan extension lists and the second creates the Vulkan device and session. `tools/steam_frame/build.sh --vr` enables `NGB_VR` for a Frame game build too; with generated game code present it packages the game, probe and loader together.
 
 Install the package and launch its Steam shortcut so SteamVR gives it the OpenXR session. The helper has a separate booking identity for the probe:
 
@@ -138,3 +138,38 @@ ctest --test-dir build/vr-host-checks --output-on-failure
 ```
 
 On 2026-12-01 the host checks passed 1/1 and the clean AArch64 package passed ELF validation. The final 30.02-second run used Steam title `NGBFrameVRProbe`, app ID `2191671308`, and presented 2153 frames. The runtime recommended 1728x1728 per eye and selected `VK_FORMAT_R8G8B8A8_SRGB` (43), with three swapchain images per eye. The refresh-rate extension reported 120 Hz, while predicted frame periods settled to 13.889 ms (72 Hz) after four startup frames. Those rates differed in this run. The predicted-time counter recorded five startup skips and none from frame 5 onward. OpenXR ended the session cleanly with `result=ok`. See [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md) for the measured poses, FOVs and log excerpt. No eye images were captured.
+
+### Retained Renderer Gate, 2026-12-01
+
+The VR-enabled game has an owned retained-frame path. Set `NGB_VR=0 NGB_VR_RETAIN=1` to exercise it flat without an OpenXR session. I tested it as `NGBFrameVR2`, with `NGB_SAVE_DIR`, `NGB_CONFIG_DIR` and `NV2A_SHADER_CACHE` inside that title's own state directory. Its launcher uses `NGB_GAME_DIR=/home/steamos/.local/share/NGBFrame/game` directly and checks that `default.xbe` is readable. It never enters the disc installer.
+
+The gate uses `NGB_VR=0`, `NGB_D3D_THREAD=1`, `NGB_D3D_SYNC_COMPILE=1`, render scale 1 and MSAA 1. Set `NGB_VR_RETAIN_CHECK=1`, `NGB_VR_RETAIN_EVICT=1`, `NGB_VR_RETAIN_TRIGGER=<own-state>/retain.now` and `NGB_VR_RETAIN_DUMP=<own-state>/cap` in the one-shot diagnostics file. Create the trigger after Chapter 1 has loaded. The check interrupts the game's visibility tests between batches, replays each checked frame three times at each test, and compares the pictures and target baselines. It also retires cached textures so the retained frame has to keep its original GPU versions.
+
+Chapter 1 frames 17737 through 17739 passed all 18 comparisons at 720x480 with zero different bytes. Every starting baseline stayed unchanged. Six real guest query results remained 162 or 0 pixels, matching their counts before replay. Each frame retained 67 retired texture images; two guest vertex ranges had been overwritten before later replays. The exact measurements and reproduction switches are in [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md#flat-ownership-checks).
+
+The normal flat renderer compiled with all 205 compiler commands unchanged, and the VR host CTest passed 1/1. Those flat checks are separate from the game's stereo measurements below.
+
+### Fixed-Function Stereo, 2026-12-01
+
+Build and install the separate title from WSL:
+
+```sh
+NGB_FRAME_WORK=~/build/ngb-vr2 NGB_FRAME_ZIG=/path/to/zig-0.16/zig tools/steam_frame/build.sh --vr
+export FRAME_SESSION=ngb-frame-vr
+export FRAME_PURPOSE="<your session name>: NGB stereo install"
+tools/steam_frame/frame.sh vr-install ~/build/ngb-vr2/package/NGBFrameVR-<build-id>
+```
+
+Its launcher uses `~/.local/share/NGBFrame/game` as installed input. `NGB_GAME_DIR` can point to another already-installed directory. It checks `default.xbe` and never invokes disc extraction. Saves, settings, shaders and logs belong to `~/.local/share/NGBFrameVR`; installing it doesn't change `NGBFrame` or that title's state. The launcher skips the desktop settings screen, uses the recorded Direct3D renderer, and loads OpenXR from its packaged `lib` directory.
+
+`vr-claim`, `vr-start`, `vr-stop` and `vr-release` use the same shared booking protocol as the flat helper. Normal launch is through the `NGBFrameVR` Steam shortcut. The VR title's `diag.env` is one-shot too. `NGB_FRAME_SECONDS` asks the XR host to end its session; the launcher's timeout is a fallback. Never change audio sinks for a diagnostic. Set `NGB_AUDIO=0 SDL_AUDIODRIVER=dummy` for an unattended run.
+
+The renderer uses the game's own captured camera and fresh OpenXR views for each display frame. Both eyes redraw the same newest completed game frame. The game clock stays at 60 Hz. Fixed-function world and skinning are supported; primary programmable draws, HUD and other screen-space work are skipped with counts in the log. Menus and movies clear the eyes when they have no supported world draw. `NGB_VR_MIRROR=1` enables the flat desktop picture for inspecting those screens during bring-up. Semantic HUD and cinema composition remain later rounds.
+
+`NGB_VR_WORLD_SCALE` is a startup game-units-per-metre override, default 1. Render scale 1 and MSAA 1 draw the main targets at 720x480 and upscale into 1728x1728 R8G8B8A8_SRGB swapchains. The log distinguishes game FPS from stereo display FPS, reports GPU time for the pair, and counts prediction gaps after learning the stable predicted-time cadence. That gap count isn't SteamVR's compositor reprojection count.
+
+For an image check, create `NGB_VR_CAPTURE_TRIGGER` after setting `NGB_VR_CAPTURE_DIR` to an existing directory. It captures one acquired XR image per eye plus camera sidecars. `NGB_VR_FREEZE_FILE` holds a completed tape and its canonical reference while the game keeps running. `NGB_VR_DESK=1` enables the focused-controller-input stop guard. A `NGB_VR_POSE_FILE` containing `yaw pitch identity` affects capture only: after readback, both acquired images are redrawn with live views before release. Synthetic views are never submitted to the compositor. Delete the controls after the check.
+
+The Chapter 1 image check used retained frame 13717: 459 stereo world draws per eye, 12 skipped programmable draws, 8 skipped 2D draws and no unmatched camera. Identity eyes were byte-identical and within 1/255 of the resized canonical picture. Near-ground disparity was 19.30 px versus 5.79 px on distant cliffs after FOV rectification. Scripted yaw and pitch moved the view in the expected direction. Repeated neutral captures were identical at matching FOVs; alternating runtime FOVs produced subpixel median reprojection residuals in both eyes, with no flip. Full camera, timing and ownership measurements are in [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md#round-3-fixed-function-stereo).
+
+The final 37.912-second Chapter 1 measurement averaged 72.006 stereo fps with zero additional predicted-time gaps, while the game averaged 59.986 fps. Both eyes together used 3.140 ms GPU on average, maximum 3.556 ms across 2760 pairs. The entire 21400-frame run had 3 gaps before that measurement and 10 from the deliberate image readback. The integrated flat ownership rerun also passed all 18 exact comparisons and six query checks. The complete `NGB_VR=OFF` game built with all 205 compile commands unchanged; the bridge host checks passed 1/1.

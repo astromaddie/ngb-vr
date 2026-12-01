@@ -108,6 +108,13 @@ if(NGB_VR)
     target_compile_features(ngb_vr_bridge PUBLIC cxx_std_20)
     target_compile_options(ngb_vr_bridge PRIVATE ${NGB_OPT_LEVEL} -fno-strict-aliasing)
 
+    add_library(ngb_vr_host STATIC src/vr/openxr_host.cpp)
+    target_include_directories(ngb_vr_host PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" PRIVATE
+        "${NGB_FRAME_OPENXR_INCLUDE_DIR}" "${NGB_VULKAN_HEADERS}")
+    target_compile_features(ngb_vr_host PUBLIC cxx_std_20)
+    target_compile_options(ngb_vr_host PRIVATE ${NGB_OPT_LEVEL} -fno-strict-aliasing)
+    target_link_libraries(ngb_vr_host PUBLIC ngb_vr_bridge ${CMAKE_DL_LIBS} Threads::Threads m)
+
     add_executable(ngb_frame_vr_probe src/vr/openxr_probe.cpp)
     target_include_directories(ngb_frame_vr_probe PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -158,6 +165,10 @@ if(NGB_FRAME_COMPILE_ONLY)
 endif()
 
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
+if(NGB_VR)
+    target_compile_definitions(xbox_nv2a_vk PRIVATE NGB_VR)
+    target_include_directories(xbox_nv2a_vk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+endif()
 
 # nv2a_vk's shim/hw/xbox/nv2a is a git symlink to xemu/. A Windows checkout
 # (core.symlinks off) writes it as a one-line text file, which breaks a WSL build
@@ -348,7 +359,7 @@ if(NGB_NV2A_VK)
     target_compile_options(ngb_d3d PRIVATE ${NGB_OPT_LEVEL} -fno-strict-aliasing)
     if(NGB_VR)
         target_compile_definitions(ngb_d3d PRIVATE NGB_VR)
-        target_link_libraries(ngb_d3d PRIVATE ngb_vr_bridge)
+        target_link_libraries(ngb_d3d PRIVATE ngb_vr_host)
     endif()
 endif()
 
@@ -392,7 +403,7 @@ endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 if(NGB_VR)
     target_compile_definitions(${PROJECT_NAME} PRIVATE NGB_VR)
-    target_link_libraries(${PROJECT_NAME} PRIVATE ngb_vr_bridge)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ngb_vr_host)
 endif()
 if(WIN32)   # the resource script includes these: rebuilt when they change, not only ngb.rc
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/ngb.rc PROPERTIES OBJECT_DEPENDS
@@ -451,7 +462,9 @@ else()
     target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS} m)
 endif()
 if(NGB_VR)
-    set_property(TARGET ${PROJECT_NAME} PROPERTY BUILD_RPATH "$ORIGIN/lib")
+    set_property(TARGET ${PROJECT_NAME} PROPERTY SKIP_BUILD_RPATH FALSE)
+    set_property(TARGET ${PROJECT_NAME} PROPERTY BUILD_WITH_INSTALL_RPATH TRUE)
+    set_property(TARGET ${PROJECT_NAME} PROPERTY INSTALL_RPATH "$ORIGIN/lib")
 endif()
 
 # ── First-run setup window (Qt) ─────────────────────────────────
@@ -522,6 +535,10 @@ function(ngb_arcade_program target output gen_dir xbe dsound)
         add_executable(${target} ${sources})
     endif()
     target_link_libraries(${target} PRIVATE xboxrecomp xbox_nv2a_vk)
+    if(NGB_VR)
+        target_sources(${target} PRIVATE src/vr/flat_hooks.c)
+        target_include_directories(${target} PRIVATE "${XBOXRECOMP_DIR}/third_party/Vulkan-Headers/include")
+    endif()
     target_compile_definitions(${target} PRIVATE NGB_NV2A_VK TRILOGY_XBE="${xbe}")
     if(NGB_TRILOGY_ABI_CHECK)
         target_compile_definitions(${target} PRIVATE NGB_TRILOGY_ABI_CHECK)

@@ -23,6 +23,10 @@
 #include "nv2a_vk_share.h"
 #include "xemu-version.h"
 #include "nv2a_host_vk.h"
+#ifdef NGB_VR
+#include "vr/lifecycle.h"
+#include "vr/vulkan_hooks.h"
+#endif
 
 #define VkExtensionPropertiesArray GArray
 #define StringArray GArray
@@ -222,6 +226,10 @@ static bool create_instance(PGRAPHState *pg, Error **errp)
          * Adreno 6xx drivers need (testing it on the desktop) */
         if (getenv("NV2A_VK_NO13"))
             instance_version = MIN(instance_version, VK_API_VERSION_1_2);
+#ifdef NGB_VR
+        /* SteamVR advertises Vulkan 1.2. Keep the feature chain on its KHR path. */
+        if (ngb_vr_enabled()) instance_version = MIN(instance_version, VK_API_VERSION_1_2);
+#endif
     }
     if (instance_version < VK_API_VERSION_1_1) {
         error_setg(errp, "Vulkan 1.1 or higher is required");
@@ -308,6 +316,10 @@ static bool create_instance(PGRAPHState *pg, Error **errp)
         }
     }
 
+#ifdef NGB_VR
+    if (ngb_vr_enabled()) result = ngb_vr_create_instance(vkGetInstanceProcAddr, &create_info, &r->instance);
+    else
+#endif
     result = vkCreateInstance(&create_info, NULL, &r->instance);
     if (result != VK_SUCCESS) {
         error_setg(errp, "Failed to create instance (%d)", result);
@@ -533,6 +545,16 @@ static bool select_physical_device(PGRAPHState *pg, Error **errp)
         return false;
     }
 
+#ifdef NGB_VR
+    if (ngb_vr_enabled()) {
+        if (ngb_vr_physical_device(r->instance, &r->physical_device) != VK_SUCCESS ||
+            !is_device_compatible(r->physical_device)) {
+            error_setg(errp, "The OpenXR runtime's Vulkan device cannot run the renderer");
+            return false;
+        }
+    }
+#endif
+
     vkGetPhysicalDeviceProperties(r->physical_device, &r->device_props);
     xemu_settings_set_string(&g_config.display.vulkan.preferred_physical_device,
                              r->device_props.deviceName);
@@ -723,6 +745,11 @@ static bool create_logical_device(PGRAPHState *pg, Error **errp)
         device_create_info.ppEnabledLayerNames = validation_layers;
     }
 
+#ifdef NGB_VR
+    if (ngb_vr_enabled()) result = ngb_vr_create_device(vkGetInstanceProcAddr, r->physical_device,
+                                                       &device_create_info, &r->device);
+    else
+#endif
     result = vkCreateDevice(r->physical_device, &device_create_info, NULL,
                             &r->device);
     if (result != VK_SUCCESS) {
@@ -820,6 +847,9 @@ void pgraph_vk_init_instance(PGRAPHState *pg, Error **errp)
 void pgraph_vk_finalize_instance(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
+#ifdef NGB_VR
+    ngb_vr_stop();
+#endif
 
     if (r->device != VK_NULL_HANDLE) {
         nv2a_host_vk_finalize(pg);

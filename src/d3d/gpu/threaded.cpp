@@ -1,3 +1,7 @@
+#ifdef NGB_VR
+#include "vr/openxr_host.h"
+#include <fstream>
+#endif
 // The renderer behind a recording of the title's calls (docs/renderer.md). The title's thread records each call with
 // what the console takes at call time -- the state that changed, the resource headers it names, its indices and
 // rects, the game's side of it (gpu::Peek) -- and the recording is drawn from: vertex, texture and surface memory are
@@ -96,6 +100,9 @@ struct HeaderSend {
 };
 
 struct Batch {
+#ifdef NGB_VR
+    bool query_end_boundary = false;
+#endif
     uint64_t id = 0;
     uint64_t handed_us = 0;   // (NV2A_PACE_LOG)
     uint32_t put = 0;   // the title's DMA_PUT as it was handed over: the push buffer may be read this far once drawn
@@ -158,6 +165,13 @@ class Recorded final : public Backend {
 public:
     Recorded(std::unique_ptr<Backend> inner, bool thread) : inner_(std::move(inner)), ranges_(StateRanges()), thread_(thread) {
         cur_ = NewBatch();
+#ifdef NGB_VR
+        if (ngb_vr_enabled()) ngb::vr::setWake([](void* p) {
+            auto& recorder = *static_cast<Recorded*>(p);
+            std::lock_guard lock(recorder.m_);
+            recorder.cv_.notify_one();
+        }, this);
+#endif
         if (interp_) inner_->SetHold(true);
         if (thread_) {
             g_recorded.store(this);
@@ -179,7 +193,13 @@ public:
     // Only exit() comes here (the game leaves by _exit): the thread is stopped and waited for, so nothing of this is
     // freed under it. A guest thread in the hook is let out first.
     ~Recorded() override {
-        if (!thread_) return;
+        if (!thread_) {
+#ifdef NGB_VR
+            DropRetained(retained_building_);
+            DropRetained(retained_complete_);
+#endif
+            return;
+        }
         nv2a_user_read_hook = nullptr;
         g_recorded.store(nullptr);
         for (int i = 0; g_hook_busy.load(); i++) {   // (a thread held in the hook past 5 s: leaving, not freeing)
@@ -318,10 +338,19 @@ public:
     }
     void VisibilityEnd(uint32_t report) override {
         std::lock_guard lock(cap_);
+#ifdef NGB_VR
+        // The check interrupts the game's actual test after its draws, before
+        // its end/report. Normal recording keeps its usual batch boundaries.
+        if (retain_check_) { cur_->query_end_boundary = true; Submit(); }
+#endif
         Cmd c{Op::VisEnd};
         c.a = report;
         cur_->cmds.push_back(c);
-        if (!thread_) Submit();
+        if (!thread_
+#ifdef NGB_VR
+            || retain_check_
+#endif
+        ) Submit();
     }
 
     // The title reads the push buffer's progress (it may be waiting on it): what it has recorded since the last
@@ -480,6 +509,9 @@ private:
             g_header_view = &headers_;
             ExecuteBatch(*cur_);
             Drawn(cur_);
+#ifdef NGB_VR
+            if (retain_) ServiceRetained();
+#endif
             g_header_view = was;
             cur_ = NewBatch();
             return id;
@@ -555,6 +587,9 @@ private:
     }
 
     void Recycle(Batch* b) {
+#ifdef NGB_VR
+        b->query_end_boundary = false;
+#endif
         b->cmds.clear();
         b->bytes.clear();
         b->vs.clear();
@@ -568,13 +603,142 @@ private:
         free_.push_back(b);
     }
 
+#ifdef NGB_VR
+    struct RetainedTape {
+        std::vector<Batch*> batches;
+        State state;
+        std::unordered_map<uint32_t, HeaderCopy> headers;
+        Peek peek{};
+        std::unique_ptr<RetainedFrame> resources;
+        uint32_t frame = 0;
+    };
+    void DropRetained(std::unique_ptr<RetainedTape>& tape) {
+        if (!tape) return;
+        inner_->RetainDiscard(std::move(tape->resources));
+        for (Batch* batch : tape->batches) Recycle(batch);
+        tape.reset();
+    }
+    void BeginRetained() {
+        if (retained_building_) return;
+        retained_building_ = std::make_unique<RetainedTape>();
+        auto& tape = *retained_building_;
+        tape.state = state_;
+        tape.headers = headers_;
+        tape.peek = last_peek_;
+        tape.frame = ++retained_frame_;
+        tape.resources = inner_->RetainBegin();
+        if (!tape.resources) {
+            std::fprintf(stderr, "[retain] backend has no retained-frame implementation\n");
+            std::abort();
+        }
+    }
+    void ReplayRetained() {
+        if (!retained_complete_) return;
+        auto& tape = *retained_complete_;
+        State saved = state_;
+        auto heads = std::move(headers_);
+        state_ = tape.state;
+        headers_ = tape.headers;
+        retained_replaying_ = true;
+        const auto start = std::chrono::steady_clock::now();
+        inner_->RetainReplayBegin(*tape.resources);
+        const auto prepared = std::chrono::steady_clock::now();
+        inner_->UsePeek(tape.peek);
+        for (Batch* batch : tape.batches) ExecuteBatch(*batch);
+        const auto drawn = std::chrono::steady_clock::now();
+        inner_->RetainReplayEnd();
+        static unsigned measurements = 0;
+        if (ngb_vr_enabled() && ++measurements % 120 == 0) {
+            const auto ended = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[xr] replay_ms prepare=%.3f draw=%.3f finish=%.3f batches=%zu\n",
+                std::chrono::duration<double,std::milli>(prepared-start).count(),
+                std::chrono::duration<double,std::milli>(drawn-prepared).count(),
+                std::chrono::duration<double,std::milli>(ended-drawn).count(), tape.batches.size());
+        }
+        retained_replaying_ = false;
+        state_ = std::move(saved);
+        headers_ = std::move(heads);
+        // The backend restores its entire suspended frame context, including Peek.
+    }
+    void RetainedDrawn(Batch* batch) {
+        retained_query_boundary_ = batch->query_end_boundary;
+        retained_building_->batches.push_back(batch);
+        if (presented_) {
+            const char* freeze_path = std::getenv("NGB_VR_FREEZE_FILE");
+            const bool freeze = freeze_path && std::ifstream(freeze_path).good();
+            if (retained_broken_) {
+                DropRetained(retained_building_);
+                retained_broken_ = false;
+            } else if (retained_complete_ && retained_frozen_ && freeze) {
+                DropRetained(retained_building_);
+            } else {
+                DropRetained(retained_complete_);
+                retained_complete_ = std::move(retained_building_);
+            }
+            retained_frozen_ = freeze;
+            presented_ = false;
+            retained_batches_ = 0;
+        }
+        if (retained_building_ && retained_building_->batches.size() > kTapeMost) {
+            // A load with no present cannot grow without bound. The next complete
+            // frame starts at a present boundary; a partial tape is never published.
+            retained_broken_ = true;
+            DropRetained(retained_building_);
+        }
+    }
+    void ServiceXr() {
+        ngb::vr::service(retained_complete_ ? +[](void* p, const ngb::vr::FrameContext& frame, const ngb::vr::EyeTarget& target) {
+            auto& recorder = *static_cast<Recorded*>(p);
+            recorder.inner_->RetainEye(&frame, &target);
+            recorder.ReplayRetained();
+            recorder.inner_->RetainEye(nullptr, nullptr);
+            return true;
+        } : nullptr, this);
+    }
+    void ServiceRetained() {
+        if (!retained_complete_) return;
+        ++retained_batches_;
+        // Flat production gate: replay after later canonical batches consumed
+        // guest memory, then repeat the same frame from its immutable baseline.
+        const uint32_t test = inner_->RetainQueryId();
+        if (retained_complete_->resources->check && retained_query_boundary_ && test && test != retained_last_query_) {
+            retained_last_query_ = test;
+            bool query = inner_->RetainQueryActive();
+            for (int i = 0; i < 3; ++i) ReplayRetained();
+            std::fprintf(stderr, "[retain] interrupted frame=%u batches=%u canonical_query=%d restored=%d\n",
+                         retained_complete_->frame + 1, retained_batches_, query,
+                         inner_->RetainQueryActive() == query);
+        }
+    }
+    const bool retain_check_ = std::getenv("NGB_VR_RETAIN_CHECK") != nullptr;
+    const bool retain_ = ngb_vr_enabled() || std::getenv("NGB_VR_RETAIN") || std::getenv("NGB_VR_RETAIN_CHECK");
+    bool retained_replaying_ = false, retained_broken_ = false;
+    bool retained_frozen_ = false;
+    bool retained_query_boundary_ = false;
+    uint32_t retained_frame_ = 0, retained_batches_ = 0;
+    uint32_t retained_last_query_ = 0;
+    std::unique_ptr<RetainedTape> retained_building_, retained_complete_;
+#endif
+
     void Run() {
         g_header_view = &headers_;
         for (;;) {
+#ifdef NGB_VR
+            if (ngb_vr_enabled()) {
+                ServiceXr();
+                // A steady stream of XR wakeups can prevent the idle timeout.
+                // Still release guest commands and PFIFO progress between eyes.
+                if (cap_.try_lock()) { Release(); cap_.unlock(); }
+            }
+#endif
             Batch* b = nullptr;
             {
                 std::unique_lock lock(m_);
-                if (!cv_.wait_for(lock, kIdleTake, [&] { return stop_ || !queue_.empty(); })) {
+                if (!cv_.wait_for(lock, kIdleTake, [&] { return stop_ || !queue_.empty()
+#ifdef NGB_VR
+                    || ngb::vr::framePending()
+#endif
+                    ; })) {
                     // nothing handed over for a while: what the title has recorded may be what it waits on
                     lock.unlock();
                     if (g_pace_on) g_pace.idle++;
@@ -587,7 +751,7 @@ private:
                     }
                     continue;
                 }
-                if (queue_.empty()) break;
+                if (queue_.empty()) { if (stop_) break; else continue; }
                 b = queue_.front();
                 queue_.pop_front();
             }
@@ -621,7 +785,18 @@ private:
                 done_.store(id);
             }
             done_cv_.notify_all();
+#ifdef NGB_VR
+            if (retain_) ServiceRetained();
+#endif
         }
+#ifdef NGB_VR
+        ngb::vr::stopOnRenderer();
+        ngb::vr::setWake(nullptr, nullptr);
+        if (retain_) {
+            DropRetained(retained_building_);
+            DropRetained(retained_complete_);
+        }
+#endif
         std::lock_guard lock(m_);
         exited_ = true;
         done_cv_.notify_all();
@@ -631,6 +806,9 @@ private:
     // headers as the frame began, so that its commands can be drawn again -- the renderer in its replay (SetReplay):
     // nothing written back to the title. Step 1: each frame drawn a second time just after it, as it was.
     void Drawn(Batch* b) {
+#ifdef NGB_VR
+        if (retain_) { RetainedDrawn(b); return; }
+#endif
         if (!interp_) {
             Recycle(b);
             if (presented_) {   // a frame's end: switched on (g_interp, the setting) from the next frame
@@ -2000,6 +2178,9 @@ private:
     }
 
     void ExecuteBatch(Batch& b) {
+#ifdef NGB_VR
+        if (retain_ && !retained_replaying_) BeginRetained();
+#endif
         for (const Cmd& c : b.cmds) Execute(b, c);
         for (uint32_t a : hosted_) headers_[a].host = nullptr;   // (its bytes go with the batch)
         hosted_.clear();
@@ -2035,7 +2216,11 @@ private:
                 Peek p;
                 std::memcpy(&p, data, sizeof p);
                 inner_->UsePeek(p);
-                if (!replaying_) {
+                if (!replaying_
+#ifdef NGB_VR
+                    && !retained_replaying_
+#endif
+                ) {
                     last_peek_ = p;
                     have_peek_ = true;
                 }
@@ -2055,12 +2240,23 @@ private:
                              c.c ? b.bytes.data() + c.c - 1 : nullptr);
                 break;
             case Op::Present:
+#ifdef NGB_VR
+                if (retained_replaying_) {
+                    inner_->Present(c.s1);
+                    break;
+                }
+                if (retain_) inner_->RetainSeal(*retained_building_->resources, c.s1);
+#endif
                 inner_->UseQuick(b.quick[size_t(c.quick)]);
                 inner_->Present(c.s1);
                 presented_ = true;
                 break;
             case Op::Flush: inner_->Flush(); break;
-            case Op::Gamma: inner_->SetGamma(data); break;
+            case Op::Gamma:
+#ifdef NGB_VR
+                if (retained_replaying_) break;   // raw front replay; the XR output owns colour conversion
+#endif
+                inner_->SetGamma(data); break;
             case Op::VisBegin: inner_->VisibilityBegin(); break;
             case Op::VisEnd: inner_->VisibilityEnd(c.a); break;
         }
@@ -2069,7 +2265,11 @@ private:
     std::unique_ptr<Backend> inner_;
     std::vector<Range> ranges_;
     const bool thread_;
-    bool interp_ = g_interp.load() != 0;   // (the render thread's: on or off at a frame's end only)
+    bool interp_ = g_interp.load() != 0
+#ifdef NGB_VR
+        && !retain_
+#endif
+        ;   // (the render thread's: on or off at a frame's end only)
     std::vector<Batch*> tape_;
     State tape_state_;
     std::unordered_map<uint32_t, HeaderCopy> tape_headers_;
@@ -2171,6 +2371,9 @@ std::atomic<int> g_interp{0};
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) {
     const char* e = std::getenv("NGB_D3D_THREAD");
     bool thread = !(e && !std::strcmp(e, "capture"));
+#ifdef NGB_VR
+    thread |= ngb_vr_enabled();
+#endif
     return std::make_unique<Recorded>(std::move(inner), thread);
 }
 

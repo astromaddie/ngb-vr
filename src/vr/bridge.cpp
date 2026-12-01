@@ -116,6 +116,51 @@ namespace ngb::vr
         return true;
     }
 
+    bool makeNativeEye(const NativeCamera &native, const Pose &origin, const View &eye,
+                       float worldUnitsPerMeter, NativeCamera &out) noexcept
+    {
+        View center = eye;
+        if (std::abs(std::abs(native.projection[11]) - 1.0f) > 0.001f ||
+            std::abs(native.projection[15]) > 0.001f) return false;
+        center.pose = origin;
+        EyeMatrices eyeMatrices, originMatrices;
+        if (!makeEyeMatrices(eye, worldUnitsPerMeter, 1.0f, 2.0f, eyeMatrices) ||
+            !makeEyeMatrices(center, worldUnitsPerMeter, 1.0f, 2.0f, originMatrices)) return false;
+        auto multiply = [](const auto &a, const auto &b) {
+            std::array<float, 16> c{};
+            for (int r = 0; r < 4; ++r) for (int col = 0; col < 4; ++col)
+                for (int k = 0; k < 4; ++k) c[r * 4 + col] += a[r * 4 + k] * b[k * 4 + col];
+            return c;
+        };
+        // Invert the rigid origin view. Interpreting these column-major XR
+        // arrays as row matrices transposes them, matching the game's convention.
+        std::array<float, 16> originPose{};
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
+            originPose[r * 4 + c] = originMatrices.view[c * 4 + r];
+        originPose[15] = 1;
+        for (int c = 0; c < 3; ++c) for (int k = 0; k < 3; ++k)
+            originPose[12 + c] -= originMatrices.view[12 + k] * originPose[k * 4 + c];
+        auto relative = multiply(originPose, eyeMatrices.view);
+        const float handed = native.projection[11] >= 0 ? 1.0f : -1.0f;
+        const float sign[] = {1, 1, -handed, 1};
+        for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c)
+            relative[r * 4 + c] *= sign[r] * sign[c];
+        out.view = multiply(native.view, relative);
+        out.projection = {};
+        const float left = std::tan(eye.fov.angleLeft), right = std::tan(eye.fov.angleRight);
+        const float up = std::tan(eye.fov.angleUp), down = std::tan(eye.fov.angleDown);
+        out.projection[0] = 2.0f / (right - left);
+        out.projection[5] = 2.0f / (up - down); // the renderer already uses a negative Vulkan viewport
+        out.projection[8] = -handed * (right + left) / (right - left);
+        out.projection[9] = -handed * (up + down) / (up - down);
+        out.projection[10] = native.projection[10];
+        out.projection[11] = native.projection[11];
+        out.projection[14] = native.projection[14];
+        for (float v : out.view) if (!finite(v)) return false;
+        for (float v : out.projection) if (!finite(v)) return false;
+        return true;
+    }
+
     FrameResult runFrame(XrInterface &xr, RenderFrame render, void *user, float worldUnitsPerMeter,
                          float nearPlane, float farPlane)
     {
@@ -125,6 +170,14 @@ namespace ngb::vr
             result.status = FrameStatus::WaitFailed;
             return result;
         }
+        return runWaitedFrame(xr, result.context.timing, render, user, worldUnitsPerMeter, nearPlane, farPlane);
+    }
+
+    FrameResult runWaitedFrame(XrInterface &xr, const FrameTiming &timing, RenderFrame render, void *user,
+                              float worldUnitsPerMeter, float nearPlane, float farPlane)
+    {
+        FrameResult result{};
+        result.context.timing = timing;
         if (!xr.beginFrame())
         {
             result.status = FrameStatus::BeginFailed;
@@ -134,7 +187,7 @@ namespace ngb::vr
         const bool validTiming = result.context.timing.predictedDisplayTimeNs > 0 &&
                                  result.context.timing.predictedDisplayPeriodNs > 0;
         LocatedViews views{};
-        const bool located = xr.locateViews(result.context.timing.predictedDisplayTimeNs, views);
+        const bool located = validTiming && xr.locateViews(result.context.timing.predictedDisplayTimeNs, views);
         bool readyToRender = false;
         if (validTiming && located && views.count == 2)
         {
@@ -163,8 +216,10 @@ namespace ngb::vr
             result.status = FrameStatus::Empty;
 
         const FrameContext *projection = result.submittedProjection ? &result.context : nullptr;
-        if (!xr.endFrame(projection))
+        if (!xr.endFrame(projection)) {
+            result.submittedProjection = false;
             result.status = FrameStatus::EndFailed;
+        }
         return result;
     }
 }

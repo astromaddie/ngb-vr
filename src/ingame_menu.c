@@ -1,3 +1,6 @@
+#ifdef NGB_VR
+#include "vr/lifecycle.h"
+#endif
 /*
  * ingame_menu.c -- the settings menu over the running game.
  *
@@ -679,6 +682,9 @@ void ngb_keep_game_for_restart(void);   /* src/main.c */
 /* Started again without the arguments (the game found as at any start: the folder kept, #59) */
 static void restart_program(void)
 {
+#ifdef NGB_VR
+    ngb_vr_stop();
+#endif
     ngb_keep_game_for_restart();
 #if defined(__ANDROID__)
     fprintf(stderr, "[MENU] Android: no starting again yet; exiting\n");   /* (the program is the app's process) */

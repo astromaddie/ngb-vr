@@ -2524,6 +2524,9 @@ static void present_locked(PGRAPHState *pg, bool on_pfifo)
     present_leave();
 }
 
+#ifdef NGB_VR
+extern int ngb_vr_enabled(void);
+#endif
 static void present_frame(PGRAPHState *pg, bool on_pfifo)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -2564,6 +2567,18 @@ static void present_frame(PGRAPHState *pg, bool on_pfifo)
                 capture_display(pg);
         }
     }
+#ifdef NGB_VR
+    if (ngb_vr_enabled() && !getenv("NGB_VR_MIRROR")) {
+        /* A window present can hold the shared queue through a desktop refresh.
+         * XR owns display pacing; the guest still flips and captures normally. */
+        fps_track();
+        nv2a_overlay_wanted();
+        if (on_pfifo && __atomic_exchange_n(&s_quality_set, 0, __ATOMIC_ACQ_REL))
+            pgraph_vk_apply_quality(container_of(pg, NV2AState, pgraph), s_q_scale, s_q_aniso, s_q_shadow);
+        ++s_frame;
+        return;
+    }
+#endif
 #ifdef __ANDROID__
     if (!android_surface_current(r))
         return;

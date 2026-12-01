@@ -1,0 +1,565 @@
+// Included by backend.cpp only with NGB_VR. A retained draw owns the input
+// assembler's consumed ranges and the exact texture versions it resolved.
+struct VulkanBackend::RetainedDraw {
+    Assembled assembly;
+    std::array<std::vector<uint8_t>, 16> buffers;
+    std::vector<uint8_t> indices;
+    std::array<uint32_t, 16> guest_ranges{};
+    bool assembled = false;
+    ngb::vr::NativeCamera native;
+    bool primary = false, programmable = false, fixed_camera = false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    PipeKey pipeline_key{};
+    struct Binding {
+        Image image;             // immutable resolved texture, including its palette and pack version
+        TextureDesc desc{};
+        TexInfo info{};
+        uint64_t target = 0;      // target dependencies are evaluated in the replay's own namespace
+        bool from_target = false;
+        bool invalidated = false;
+    } textures[4];
+    int compact = 0, shaped = 0, quick_frozen = 0;
+    int glow = 0;
+    GlowFootprintValues footprint;
+    double aspect = 4.0 / 3.0;
+
+    void Capture(const Assembled& a) {
+        assembly = a;
+        for (size_t i = 0; i < a.buffer_count; ++i)
+            if (a.buffers[i].src && a.buffers[i].bytes) {
+                buffers[i].assign(a.buffers[i].src, a.buffers[i].src + a.buffers[i].bytes);
+                uintptr_t guest = uintptr_t(a.buffers[i].src) - uintptr_t(g_xbox_mem_offset);
+                if (guest >= 0x80000000ull && guest + a.buffers[i].bytes <= 0x88000000ull)
+                    guest_ranges[i] = uint32_t(guest);
+            }
+        if (a.index_src && a.index_count) {
+            const auto* p = static_cast<const uint8_t*>(a.index_src);
+            indices.assign(p, p + size_t(a.index_count) * (a.index16 ? 2 : 4));
+        }
+        assembled = true;
+    }
+    void Restore(Assembled& a) const {
+        a = assembly;
+        for (size_t i = 0; i < a.buffer_count; ++i)
+            a.buffers[i].src = buffers[i].empty() ? nullptr : buffers[i].data();
+        a.index_src = indices.empty() ? nullptr : indices.data();
+    }
+};
+
+struct VulkanBackend::Retained : RetainedFrame {
+    RetainedHistory baseline;
+    std::deque<RetainedDraw> draws;
+    Surface front;
+    ngb::vr::NativeCamera camera;
+    bool has_camera = false;
+    uint64_t camera_hash = 0;
+    Image reference;
+    uint32_t present = 0;
+    uint64_t baseline_hash = 0;
+    unsigned replays = 0;
+    uint64_t query_signature = 0;
+    bool query_active = false;
+    double query_pixels = 0;
+    int glow = 0;
+    GlowFootprintValues footprint;
+};
+
+int VulkanBackend::GlowMode() const {
+    if (retained_draw_) return retained_draw_->glow;
+    return retained_replay_ ? retained_replay_->glow : gpu::GlowMode();
+}
+GlowFootprintValues VulkanBackend::GlowFootprint() const {
+    if (retained_draw_) return retained_draw_->footprint;
+    return retained_replay_ ? retained_replay_->footprint : gpu::GlowFootprint();
+}
+double VulkanBackend::SparkAspect() const {
+    // A retained draw always supplies this; the free helper is declared later.
+    return retained_draw_ ? retained_draw_->aspect : gpu::GlowFootprint().aspect;
+}
+
+bool VulkanBackend::InitRetainedSubmission() {
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = qfam_;
+    VKCHECK(d_.vkCreateCommandPool(dev_, &pci, nullptr, &pool_));
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = pool_;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 2;
+    VKCHECK(d_.vkAllocateCommandBuffers(dev_, &cai, cmds_));
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    for (auto& f : fences_) VKCHECK(d_.vkCreateFence(dev_, &fci, nullptr, &f));
+    cmd_ = cmds_[0];
+    fence_ = fences_[0];
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = kRingSize;
+    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info;
+    VKCHECK(vmaCreateBuffer(vma_, &bci, &aci, &ring_, &ring_mem_, &info));
+    ring_cpu_ = static_cast<uint8_t*>(info.pMappedData);
+    // This context has no visibility pools and can never write a guest report.
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(phys_, &properties);
+    ts_period_ns_ = properties.limits.timestampPeriod;
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qci.queryCount = 2;
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys_, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(phys_, &count, families.data());
+    if (qfam_ < count && families[qfam_].timestampValidBits)
+        for (auto& p : ts_pool_) VKCHECK(d_.vkCreateQueryPool(dev_, &qci, nullptr, &p));
+    return true;
+}
+
+void VulkanBackend::DestroyRetainedSubmission() {
+    Submit();
+    for (auto& pins : eye_pins_) pins.clear();
+    for (auto& r : graveyard_) {
+        if (r.view) d_.vkDestroyImageView(dev_, r.view, nullptr);
+        DestroyImage(r.img);
+    }
+    graveyard_.clear();
+    for (auto& pools : set_pools_)
+        for (auto p : pools) d_.vkDestroyDescriptorPool(dev_, p, nullptr);
+    for (auto p : ts_pool_) if (p) d_.vkDestroyQueryPool(dev_, p, nullptr);
+    for (auto f : fences_) if (f) d_.vkDestroyFence(dev_, f, nullptr);
+    if (pool_) d_.vkDestroyCommandPool(dev_, pool_, nullptr);
+    if (ring_) vmaDestroyBuffer(vma_, ring_, ring_mem_);
+    static_cast<RetainedSubmission&>(*this) = {};
+}
+
+void VulkanBackend::CopyRetainedImage(Image& dst, Image& src) {
+    dst = {};
+    if (!src.image) return;
+    const auto layout = src.layout;
+    VkImageUsageFlags usage = (src.samples == 1 ? VK_IMAGE_USAGE_SAMPLED_BIT : 0) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | (src.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
+                                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    if (!CreateImage(dst, src.format, src.w, src.h, src.layers, src.levels, src.depth,
+                     src.layers == 6, usage, src.samples))
+        ngb_renderer_fatal("Could not retain a render target.");
+    if (layout == VK_IMAGE_LAYOUT_UNDEFINED) return;
+    Barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    Barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (uint32_t level = 0; level < src.levels; ++level) {
+        VkImageCopy copies[2]{};
+        copies[0].srcSubresource = copies[0].dstSubresource = {
+            src.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, level, 0, src.layers};
+        copies[0].extent = {std::max(src.w >> level, 1u), std::max(src.h >> level, 1u), 1};
+        copies[1] = copies[0];
+        copies[1].srcSubresource.aspectMask = copies[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        d_.vkCmdCopyImage(cmd_, src.image, src.layout, dst.image, dst.layout, src.depth ? 2 : 1, copies);
+    }
+    Barrier(src, layout);   // canonical recording still sees exactly its previous layout
+    Barrier(dst, layout);
+}
+
+void VulkanBackend::CloneRetainedHistory(RetainedHistory& dst, RetainedHistory& src) {
+    Begin();
+    EndRendering();
+    dst = src;
+    dst.targets_.clear();
+    for (auto& [key, target] : src.targets_) {
+        if (key & kReplayBits) continue;
+        auto& copy = dst.targets_[key];
+        copy = target;
+        CopyRetainedImage(copy.img, target.img);
+        // An undefined image still needs its allocation and shape when first used.
+        if (!copy.img.image) {
+            const auto& img = target.img;
+            if (!CreateImage(copy.img, img.format, img.w, img.h, 1, 1, img.depth, false,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                (img.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)))
+                ngb_renderer_fatal("Could not retain an empty render target.");
+        }
+        CopyRetainedImage(copy.ms, target.ms);
+        CopyRetainedImage(copy.fb, target.fb);
+    }
+    for (int i = 0; i < 3; ++i) CopyRetainedImage(dst.continuous_glow_[i], src.continuous_glow_[i]);
+    for (int i = 0; i < 2; ++i) CopyRetainedImage(dst.glow_soft_[i], src.glow_soft_[i]);
+    CopyRetainedImage(dst.glow_avg_, src.glow_avg_);
+    CopyRetainedImage(dst.quick_background_, src.quick_background_);
+    CopyRetainedImage(dst.quick_blur_, src.quick_blur_);
+    CopyRetainedImage(dst.quick_full_, src.quick_full_);
+}
+
+void VulkanBackend::RetireRetainedHistory(RetainedHistory& h) {
+    for (auto& [key, target] : h.targets_) {
+        Retire(target.img);
+        if (target.ms.image) Retire(target.ms);
+        if (target.fb.image) Retire(target.fb);
+    }
+    h.targets_.clear();
+    for (auto& image : h.continuous_glow_) if (image.image) Retire(image);
+    for (auto& image : h.glow_soft_) if (image.image) Retire(image);
+    for (auto* image : {&h.glow_avg_, &h.quick_background_, &h.quick_blur_, &h.quick_full_})
+        if (image->image) Retire(*image);
+}
+
+std::unique_ptr<RetainedFrame> VulkanBackend::RetainBegin() {
+    auto frame = std::make_unique<Retained>();
+    frame->glow = gpu::GlowMode();
+    frame->footprint = gpu::GlowFootprint();
+    frame->present = presents_ + 1;
+    static uint32_t from = std::getenv("NGB_VR_RETAIN_FROM") ?
+        uint32_t(std::atoi(std::getenv("NGB_VR_RETAIN_FROM"))) : ~0u;
+    if (const char* trigger = std::getenv("NGB_VR_RETAIN_TRIGGER")) {
+        if (access(trigger, F_OK) == 0) {
+            std::remove(trigger);
+            from = frame->present;
+        }
+    }
+    frame->check = std::getenv("NGB_VR_RETAIN_CHECK") && frame->present >= from && frame->present < from + 3;
+    CloneRetainedHistory(frame->baseline, *this);
+    if (frame->check) frame->baseline_hash = RetainedBaselineHash(*frame);
+    retaining_ = frame.get();
+    return frame;
+}
+
+void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
+    auto& frame = static_cast<Retained&>(handle);
+    frame.front = front;
+    // Shadow and reflection cameras keep their own passes. The main camera is
+    // the fixed-function view responsible for most geometry on the front target.
+    std::map<std::array<float, 16>, uint64_t> cameras;
+    for (const auto& draw : frame.draws) if (draw.primary && draw.fixed_camera)
+        cameras[draw.native.view] += std::max(draw.assembly.vertex_count, draw.assembly.index_count);
+    uint64_t most = 0;
+    for (const auto& draw : frame.draws) if (draw.primary && draw.fixed_camera && cameras[draw.native.view] > most) {
+        most = cameras[draw.native.view]; frame.camera = draw.native; frame.has_camera = true;
+    }
+    for (const auto& draw : frame.draws)
+        frame.camera_hash = Hash(&draw.native, sizeof draw.native, frame.camera_hash);
+    if (ngb_vr_enabled() && frame.present % 120 == 0)
+        std::fprintf(stderr, "[xr] native camera frame=%u available=%d groups=%zu vertices=%llu projection=%g,%g,%g,%g\n",
+            frame.present, frame.has_camera, cameras.size(), (unsigned long long)most,
+            frame.camera.projection[0], frame.camera.projection[5], frame.camera.projection[10], frame.camera.projection[14]);
+    const char* freeze = std::getenv("NGB_VR_FREEZE_FILE");
+    if (frame.check || (freeze && access(freeze, F_OK) == 0)) {
+        auto* target = EnsureTarget(front, false);
+        if (target) CopyRetainedImage(frame.reference, target->img);
+    }
+    if (frame.check) {
+        if (std::getenv("NGB_VR_RETAIN_EVICT")) {
+            // Exercise the real cache replacement/retirement path. Later
+            // canonical draws upload fresh images at these same guest keys;
+            // this frame must continue reading the versions it consumed.
+            unsigned evicted = 0;
+            for (const auto& draw : frame.draws) for (const auto& binding : draw.textures) {
+                if (!binding.image.image) continue;
+                auto texture = textures_.find(uint64_t(binding.desc.data) << 8 | binding.desc.format);
+                if (texture != textures_.end() && texture->second.img.image == binding.image.image) {
+                    Retire(texture->second.img);
+                    textures_.erase(texture);
+                    ++evicted;
+                }
+            }
+            std::fprintf(stderr, "[retain] retirement stress frame=%u evicted=%u\n", frame.present, evicted);
+        }
+    }
+    retaining_ = nullptr;
+    retained_draw_ = nullptr;
+}
+
+void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
+    auto& frame = static_cast<Retained&>(handle);
+    // This completed frame's uploads and baseline were submitted by Present.
+    // Suspend the next canonical command buffer without rotating its slot or
+    // ending its render pass. Replay only reads immutable images on this queue.
+    if (frame.check && vis_on_) Submit();   // finish the canonical query prefix for its numeric A/B check
+    frame.query_active = vis_on_;
+    frame.query_pixels = vis_sum_.count(vis_test_) ? vis_sum_.at(vis_test_) : 0;
+    if (frame.check && frame.query_active) {
+        retained_query_expected_[vis_test_] = uint32_t(std::lround(frame.query_pixels));
+    }
+    frame.query_signature = Hash(&vis_test_, sizeof vis_test_, vis_on_);
+    for (int i = 0; i < 2; ++i) {
+        for (const auto& query : vis_q_[i]) {
+            frame.query_signature = Hash(&query.test, sizeof query.test, frame.query_signature);
+            frame.query_signature = Hash(&query.div, sizeof query.div, frame.query_signature);
+        }
+        for (const auto& report : vis_end_[i]) {
+            frame.query_signature = Hash(&report.first, sizeof report.first, frame.query_signature);
+            frame.query_signature = Hash(&report.second, sizeof report.second, frame.query_signature);
+        }
+    }
+    canonical_history_ = std::move(static_cast<RetainedHistory&>(*this));
+    static_cast<RetainedHistory&>(*this) = {};
+    std::swap(static_cast<RetainedSubmission&>(*this), other_submission_);
+    if (!retained_submission_ready_) {
+        if (!InitRetainedSubmission()) ngb_renderer_fatal("Could not create the replay submission context.");
+        retained_submission_ready_ = true;
+    }
+    retained_replay_ = &frame;
+    replay_ = true;
+    retained_at_ = 0;
+    Begin();
+    if (!eye_frame_ || eye_target_->eye == 0) eye_gpu_before_ = gpu_ns_;
+    eye_camera_cached_ = false;
+    if (eye_frame_ && eye_target_->eye == 0) {
+        auto& pins = eye_pins_[slot_];
+        auto pin = [&](const Image& image) { if (image.lifetime) pins.push_back(image.lifetime); };
+        for (const auto& draw : frame.draws) for (const auto& binding : draw.textures) pin(binding.image);
+        for (const auto& [key, target] : frame.baseline.targets_) {
+            pin(target.img); pin(target.ms); pin(target.fb);
+        }
+        for (const auto& image : frame.baseline.continuous_glow_) pin(image);
+        for (const auto& image : frame.baseline.glow_soft_) pin(image);
+        for (const auto* image : {&frame.baseline.glow_avg_, &frame.baseline.quick_background_,
+             &frame.baseline.quick_blur_, &frame.baseline.quick_full_}) pin(*image);
+    }
+    eye_stereo_ = eye_program_ = eye_screen_ = eye_other_ = 0;
+    CloneRetainedHistory(*this, frame.baseline);
+    if (eye_frame_ && !eye_frame_->diagnosticIdentity) ClearEyeTargets();
+    // Layout transitions on baseline images belong to this queue, but their
+    // contents never do. Every replay starts from a new colour/depth working set.
+    bound_rt_ = bound_ds_ = draw_rt_ = nullptr;
+    retained_draw_ = nullptr;
+    if (frame.check) {
+        uint64_t ranges = 0, changed_ranges = 0, textures = 0, changed_textures = 0, rebound = 0;
+        for (const auto& draw : frame.draws) {
+            for (size_t i = 0; i < draw.assembly.buffer_count; ++i) {
+                if (!draw.guest_ranges[i]) continue;
+                ++ranges;
+                changed_ranges += std::memcmp(HostPtr(draw.guest_ranges[i]), draw.buffers[i].data(), draw.buffers[i].size()) != 0;
+            }
+            for (const auto& binding : draw.textures) {
+                if (!binding.image.image) continue;
+                ++textures;
+                auto texture = textures_.find(uint64_t(binding.desc.data) << 8 | binding.desc.format);
+                changed_textures += texture == textures_.end() || texture->second.img.image != binding.image.image;
+                rebound += texture != textures_.end() && texture->second.img.image != binding.image.image;
+            }
+        }
+        std::fprintf(stderr, "[retain] reuse frame=%u guest_ranges=%llu overwritten=%llu texture_bindings=%llu replaced=%llu rebound=%llu canonical_query=%d\n",
+            frame.present, (unsigned long long)ranges, (unsigned long long)changed_ranges,
+            (unsigned long long)textures, (unsigned long long)changed_textures, (unsigned long long)rebound, frame.query_active);
+    }
+}
+
+void VulkanBackend::RetainReplayEnd() {
+    const auto ending = std::chrono::steady_clock::now();
+    auto& frame = *retained_replay_;
+    uint64_t camera_hash = 0;
+    for (const auto& draw : frame.draws) camera_hash = Hash(&draw.native, sizeof draw.native, camera_hash);
+    if (camera_hash != frame.camera_hash) ngb_renderer_fatal("Replay changed its retained native camera snapshot.");
+    EndRendering();
+    RetireRetainedHistory(*this);
+    if (!eye_frame_ || eye_target_->eye == 1) EndFrame();
+    // The frame's logical clock is immutable; retirement uses the eye context's
+    // own completed submissions. Flat ownership checks drain synchronously.
+    if (!eye_frame_) Submit();
+    const auto submitted = std::chrono::steady_clock::now();
+    if (!eye_frame_) {
+        for (auto& retired : graveyard_) {
+            if (retired.view) d_.vkDestroyImageView(dev_, retired.view, nullptr);
+            DestroyImage(retired.img);
+        }
+        graveyard_.clear();
+    } else if (eye_target_->eye == 1) {
+        // Both eyes were submitted together. EndFrame waited the slot which is
+        // about to be reused, so only that slot's immutable input leases end.
+        eye_pins_[slot_].clear();
+        ++eye_submission_serial_;
+        const uint64_t gpu = gpu_ns_ - eye_gpu_before_;
+        if (gpu) {
+            eye_gpu_sum_ += gpu;
+            eye_gpu_peak_ = std::max(eye_gpu_peak_, gpu);
+            ++eye_gpu_samples_;
+        }
+        if (eye_submission_serial_ % 120 == 0 && eye_gpu_samples_) {
+            std::fprintf(stderr, "[xr] gpu_pair samples=%llu mean_ms=%.3f max_ms=%.3f\n",
+                (unsigned long long)eye_gpu_samples_, eye_gpu_sum_ / 1e6 / eye_gpu_samples_, eye_gpu_peak_ / 1e6);
+            eye_gpu_sum_ = eye_gpu_peak_ = eye_gpu_samples_ = 0;
+        }
+    }
+    if (eye_frame_ && ++eye_count_ % 120 < 2) {
+        std::fprintf(stderr, "[xr] eye=%u retained=%u stereo=%u skipped_program=%u skipped_2d=%u skipped_camera=%u identity=%d\n",
+            eye_target_->eye, frame.present, eye_stereo_, eye_program_, eye_screen_, eye_other_,
+            eye_frame_->diagnosticIdentity);
+        std::fprintf(stderr, "[xr] finish_ms submit=%.3f retire=%.3f\n",
+            std::chrono::duration<double,std::milli>(submitted-ending).count(),
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-submitted).count());
+    }
+    std::swap(static_cast<RetainedSubmission&>(*this), other_submission_);
+    static_cast<RetainedHistory&>(*this) = std::move(canonical_history_);
+    replay_ = false;
+    retained_replay_ = nullptr;
+    retained_draw_ = nullptr;
+    uint64_t signature = Hash(&vis_test_, sizeof vis_test_, vis_on_);
+    for (int i = 0; i < 2; ++i) {
+        for (const auto& query : vis_q_[i]) {
+            signature = Hash(&query.test, sizeof query.test, signature);
+            signature = Hash(&query.div, sizeof query.div, signature);
+        }
+        for (const auto& report : vis_end_[i]) {
+            signature = Hash(&report.first, sizeof report.first, signature);
+            signature = Hash(&report.second, sizeof report.second, signature);
+        }
+    }
+    const double pixels = vis_sum_.count(vis_test_) ? vis_sum_.at(vis_test_) : 0;
+    if (frame.check) std::fprintf(stderr, "[retain] query active=%d state_unchanged=%d test=%u prefix_before=%.3f prefix_after=%.3f\n",
+                                 frame.query_active, signature == frame.query_signature, vis_test_, frame.query_pixels, pixels);
+    if (signature != frame.query_signature) ngb_renderer_fatal("Replay changed a canonical visibility test.");
+    if (pixels != frame.query_pixels) ngb_renderer_fatal("Replay changed the canonical query prefix.");
+}
+
+void VulkanBackend::RetainDiscard(std::unique_ptr<RetainedFrame> handle) {
+    if (!handle) return;
+    auto& frame = static_cast<Retained&>(*handle);
+    if (retaining_ == &frame) retaining_ = nullptr;
+    RetireRetainedHistory(frame.baseline);
+    if (frame.reference.image) Retire(frame.reference);
+}
+
+VkImageView VulkanBackend::BindRetainedTexture(const State& s, int stage, TexInfo& info, bool& from_target) {
+    auto& binding = retained_draw_->textures[stage];
+    if (retained_replay_) {
+        info = binding.info;
+        from_target = binding.from_target;
+        if (binding.invalidated) {
+            auto it = targets_.find(binding.target);
+            if (it != targets_.end()) {
+                Retire(it->second.img);
+                if (it->second.ms.image) Retire(it->second.ms);
+                if (it->second.fb.image) Retire(it->second.fb);
+                targets_.erase(it);
+            }
+        }
+        if (!from_target) return binding.image.view;
+        auto it = targets_.find(binding.target);
+        if (it == targets_.end()) ngb_renderer_fatal("A retained draw lost its render target input.");
+        return BindTargetTexture(it->second, binding.desc, info, from_target);
+    }
+    const uint32_t header = s.textures[size_t(stage)];
+    if (header && Describe(header, binding.desc)) {
+        binding.target = uint64_t(binding.desc.data & 0x7fffffffu) << 1 |
+                         (Format(binding.desc.format).depth ? 1 : 0);
+    }
+    const bool had_target = targets_.count(binding.target) != 0;
+    VkImageView view = BindTexture(s, stage, info, from_target);
+    binding.info = info;
+    binding.from_target = from_target;
+    binding.invalidated = had_target && !targets_.count(binding.target);
+    if (view && !from_target) {
+        auto it = textures_.find(uint64_t(binding.desc.data) << 8 | binding.desc.format);
+        if (it == textures_.end() || it->second.img.view != view)
+            ngb_renderer_fatal("A retained draw lost its resolved texture version.");
+        binding.image = it->second.img;
+    }
+    return view;
+}
+
+std::vector<uint8_t> VulkanBackend::ReadRetainedImage(Image& src, VkImageAspectFlagBits aspect) {
+    if (!src.image || src.samples != 1 || src.layout == VK_IMAGE_LAYOUT_UNDEFINED) return {};
+    const size_t bytes = size_t(src.w) * src.h * (aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : 4);
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VkBuffer buffer;
+    VmaAllocation memory;
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(vma_, &bci, &aci, &buffer, &memory, &info) != VK_SUCCESS)
+        ngb_renderer_fatal("Could not read the retained-frame check.");
+    Begin();
+    const auto layout = src.layout;
+    Barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {aspect, 0, 0, 1};
+    copy.imageExtent = {src.w, src.h, 1};
+    d_.vkCmdCopyImageToBuffer(cmd_, src.image, src.layout, buffer, 1, &copy);
+    Barrier(src, layout);
+    Submit();   // diagnostic only; never used by normal eye rendering
+    vmaInvalidateAllocation(vma_, memory, 0, bytes);
+    auto* data = static_cast<uint8_t*>(info.pMappedData);
+    std::vector<uint8_t> result(data, data + bytes);
+    if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT && src.format == VK_FORMAT_D24_UNORM_S8_UINT)
+        for (size_t i = 3; i < result.size(); i += 4) result[i] = 0;   // X8 is not depth data
+    vmaDestroyBuffer(vma_, buffer, memory);
+    return result;
+}
+
+uint64_t VulkanBackend::RetainedBaselineHash(Retained& frame) {
+    uint64_t hash = 0;
+    auto image = [&](Image& img) {
+        if (img.image && img.samples != 1)
+            ngb_renderer_fatal("The retained baseline readback check needs MSAA 1.");
+        auto bytes = ReadRetainedImage(img, img.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+        hash = Hash(bytes.data(), bytes.size(), hash);
+        if (img.depth) {
+            bytes = ReadRetainedImage(img, VK_IMAGE_ASPECT_STENCIL_BIT);
+            hash = Hash(bytes.data(), bytes.size(), hash);
+        }
+    };
+    std::map<uint64_t, Target*> ordered;
+    for (auto& [key, target] : frame.baseline.targets_) ordered[key] = &target;
+    for (auto [key, target] : ordered) {
+        hash ^= key;
+        image(target->img);
+        image(target->fb);
+        image(target->ms);
+    }
+    for (auto& img : frame.baseline.continuous_glow_) image(img);
+    for (auto& img : frame.baseline.glow_soft_) image(img);
+    image(frame.baseline.glow_avg_);
+    image(frame.baseline.quick_background_);
+    image(frame.baseline.quick_blur_);
+    image(frame.baseline.quick_full_);
+    return hash;
+}
+
+void VulkanBackend::RetainedPresent(const Surface& front) {
+    auto& frame = *retained_replay_;
+    frame.replays++;
+    if (eye_frame_) {
+        auto* target = EnsureTarget(front, false);
+        if (!target) ngb_renderer_fatal("The retained eye has no front target.");
+        EyePresent(*target);
+    }
+    if (!frame.check) return;
+    auto* target = EnsureTarget(front, false);
+    if (!target || !frame.reference.image) ngb_renderer_fatal("No front image for the retained-frame check.");
+    auto reference = ReadRetainedImage(frame.reference, VK_IMAGE_ASPECT_COLOR_BIT);
+    auto replay = ReadRetainedImage(target->img, VK_IMAGE_ASPECT_COLOR_BIT);
+    uint64_t changed = 0, absolute = 0;
+    unsigned max_error = 0;
+    if (reference.size() != replay.size()) ngb_renderer_fatal("Retained front size changed.");
+    for (size_t i = 0; i < reference.size(); ++i) {
+        unsigned difference = unsigned(std::abs(int(reference[i]) - int(replay[i])));
+        changed += difference != 0;
+        absolute += difference;
+        max_error = std::max(max_error, difference);
+    }
+    uint64_t baseline = RetainedBaselineHash(frame);
+    std::fprintf(stderr, "[retain] frame=%u replay=%u draws=%zu bytes=%zu changed=%llu mae=%.9f max=%u baseline=%016llx unchanged=%d\n",
+        frame.present, frame.replays, frame.draws.size(), reference.size(), (unsigned long long)changed,
+        reference.empty() ? 0 : double(absolute) / reference.size(), max_error,
+        (unsigned long long)baseline, baseline == frame.baseline_hash);
+    if (const char* dir = std::getenv("NGB_VR_RETAIN_DUMP")) {
+        for (int i = 0; i < 2; ++i) {
+            char path[1024];
+            std::snprintf(path, sizeof path, "%s/retain-%u-%u-%s.ppm", dir, frame.present, frame.replays,
+                          i ? "replay" : "canonical");
+            if (FILE* file = std::fopen(path, "wb")) {
+                std::fprintf(file, "P6\n%u %u\n255\n", target->img.w, target->img.h);
+                const auto& pixels = i ? replay : reference;
+                for (size_t p = 0; p < pixels.size(); p += 4) {
+                    uint8_t rgb[] = {pixels[p + 2], pixels[p + 1], pixels[p]};
+                    std::fwrite(rgb, 1, 3, file);
+                }
+                std::fclose(file);
+            }
+        }
+    }
+    if (changed) ngb_renderer_fatal("Retained identity replay differs from its canonical picture.");
+    if (baseline != frame.baseline_hash) ngb_renderer_fatal("Replay changed its retained target baseline.");
+}

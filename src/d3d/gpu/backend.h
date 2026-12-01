@@ -5,6 +5,9 @@
 #include <vector>
 
 #include "gpu/state.h"
+#ifdef NGB_VR
+namespace ngb::vr { struct FrameContext; struct EyeTarget; }
+#endif
 
 namespace gpu {
 
@@ -41,9 +44,28 @@ struct QuickPeek {
     std::vector<uint32_t> crosshair_px; // its picture once made (kCrosshairSize square), else empty
 };
 
+#ifdef NGB_VR
+// The backend owns the resolved resources and starting targets. The recorder owns
+// the command tape. Neither half may be recycled while a replay is using it.
+struct RetainedFrame {
+    virtual ~RetainedFrame() = default;
+    bool check = false;
+};
+#endif
+
 class Backend {
 public:
     virtual ~Backend() = default;
+#ifdef NGB_VR
+    virtual std::unique_ptr<RetainedFrame> RetainBegin() { return {}; }
+    virtual void RetainSeal(RetainedFrame&, const Surface&) {}
+    virtual void RetainReplayBegin(RetainedFrame&) {}
+    virtual void RetainReplayEnd() {}
+    virtual void RetainDiscard(std::unique_ptr<RetainedFrame>) {}
+    virtual void RetainEye(const ngb::vr::FrameContext*, const ngb::vr::EyeTarget*) {}
+    virtual bool RetainQueryActive() const { return false; }
+    virtual uint32_t RetainQueryId() const { return 0; }
+#endif
     // the game's side of a call (Peek) and of a frame (QuickPeek), on the title's thread; and given back before
     // the call is drawn -- from then on the backend takes nothing itself
     virtual void CapturePeek(const State&, Peek&) {}

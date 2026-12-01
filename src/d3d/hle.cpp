@@ -1,3 +1,6 @@
+#ifdef NGB_VR
+#include "vr/lifecycle.h"
+#endif
 // The title's Direct3D calls as state for the renderer (docs/renderer.md). Ported from
 // SCDA-XBERecomp's xdk/d3d8.cpp (see NOTICE) to Ninja Gaiden Black's XDK 5849 D3D8LTCG build:
 // its own calling conventions (src/d3d/d3d_funcs.h), vertex programs loaded into the GPU's
@@ -633,7 +636,11 @@ void Start() {
     const char* interp = std::getenv("NGB_INTERP");
     gpu::g_interp = interp ? std::clamp(std::atoi(interp), 0, 3) : ngb_pc_setting(45);   // (NGB_INTERP=n: that mode)
     g_interp_env = interp != nullptr;
-    if (g_backend && (thread ? std::strcmp(thread, "0") != 0 : ngb_pc_setting(30) != 0 || gpu::g_interp != 0)) {
+    if (g_backend && (
+#ifdef NGB_VR
+        ngb_vr_enabled() ||
+#endif
+        (thread ? std::strcmp(thread, "0") != 0 : ngb_pc_setting(30) != 0 || gpu::g_interp != 0))) {
         g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
         __atomic_store_n(&ngb_render_threaded, 1, __ATOMIC_RELAXED);
         std::fprintf(stderr, "[D3D] drawing from a recording of the calls\n");

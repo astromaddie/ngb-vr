@@ -146,6 +146,71 @@ namespace
               "overflowed eye translation is rejected");
     }
 
+    void checkNativeCamera()
+    {
+        using namespace ngb::vr;
+        auto point = [](const std::array<float, 16>& m, std::array<float, 4> p) {
+            std::array<float, 4> q{};
+            for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) q[c] += p[r] * m[r * 4 + c];
+            return q;
+        };
+        for (float h : {-1.0f, 1.0f}) {
+            NativeCamera native{}, out;
+            native.view[0] = native.view[5] = native.view[10] = native.view[15] = 1;
+            native.projection[0] = native.projection[5] = 1;
+            native.projection[10] = h * 9 / 8;
+            native.projection[11] = h;
+            native.projection[14] = -9.0f / 8;
+            View eye;
+            eye.fov = {std::atan(-0.5f), std::atan(1.0f), std::atan(0.75f), std::atan(-0.25f)};
+            check(makeNativeEye(native, {}, eye, 4, out), "native perspective produces an eye");
+            auto low = point(out.projection, {-1, -0.5f, h * 2, 1});
+            auto high = point(out.projection, {2, 1.5f, h * 2, 1});
+            check(near(low[0] / low[3], -1) && near(low[1] / low[3], -1) &&
+                  near(high[0] / high[3], 1) && near(high[1] / high[3], 1), "native eye preserves asymmetric FOV bounds and vertical sign");
+            auto n = point(out.projection, {0, 0, h, 1});
+            auto f = point(out.projection, {0, 0, h * 9, 1});
+            check(near(n[2] / n[3], 0) && near(f[2] / f[3], 1), "native near and far depth remain unchanged");
+            Pose origin;
+            origin.orientation = {0, std::sqrt(0.5f), 0, std::sqrt(0.5f)};
+            origin.positionMeters = {3, -2, 7};
+            eye.pose = origin;
+            eye.pose.positionMeters[2] -= 0.25f;
+            check(makeNativeEye(native, origin, eye, 4, out) && near(out.view[12], -1) &&
+                  near(out.view[13], 0) && near(out.view[14], 0), "rotated head origin keeps eye translation in camera axes");
+            eye.pose = {};
+            eye.pose.positionMeters[0] = 0.032f;
+            makeNativeEye(native, {}, eye, 100, out);
+            auto nearPoint = point(out.projection, point(out.view, {0, 0, h * 100, 1}));
+            auto farPoint = point(out.projection, point(out.view, {0, 0, h * 1000, 1}));
+            const float center = -h * out.projection[8];
+            check(nearPoint[0] / nearPoint[3] < farPoint[0] / farPoint[3] &&
+                  farPoint[0] / farPoint[3] < center, "right eye shifts near geometry farther left than distant geometry");
+            native.projection[11] = 0;
+            check(!makeNativeEye(native, {}, eye, 100, out), "non-perspective camera is rejected");
+        }
+    }
+
+    void checkWaitedFrame()
+    {
+        using namespace ngb::vr;
+        FakeXr xr;
+        FrameTiming handed{2'000'000'000, 13'888'889, true};
+        int renders = 0;
+        auto result = runWaitedFrame(xr, handed, renderCount, &renders);
+        check(result.submittedProjection && renders == 1 && xr.locatedAt == handed.predictedDisplayTimeNs &&
+              xr.endedAt == handed.predictedDisplayTimeNs && xr.calls == std::vector<std::string>{"begin", "locate", "end"},
+              "waiter token is consumed once without another wait");
+        FakeXr invalid;
+        result = runWaitedFrame(invalid, {}, renderCount, &renders);
+        check(result.status == FrameStatus::InvalidFrame && invalid.calls == std::vector<std::string>{"begin", "end"},
+              "invalid waiter token ends empty without locating at zero");
+        FakeXr rejected;
+        rejected.endOk = false;
+        result = runWaitedFrame(rejected, handed, renderCount, &renders);
+        check(result.status == FrameStatus::EndFailed && !result.submittedProjection, "failed submission is never counted as a projection");
+    }
+
     void checkInjectedFrameLoop()
     {
         FakeXr xr;
@@ -182,6 +247,8 @@ int main()
 {
     checkTiming();
     checkMatrices();
+    checkNativeCamera();
+    checkWaitedFrame();
     checkInjectedFrameLoop();
     if (failures != 0)
     {
