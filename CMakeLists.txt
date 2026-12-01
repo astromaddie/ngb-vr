@@ -118,6 +118,9 @@ if(NGB_VR)
     target_link_libraries(ngb_frame_vr_probe PRIVATE ngb_vr_bridge ${CMAKE_DL_LIBS} Threads::Threads m)
     set_target_properties(ngb_frame_vr_probe PROPERTIES
         OUTPUT_NAME NGBFrameVRProbe
+        # The Frame toolchain skips build RPATHs globally. This target loads the
+        # OpenXR loader with dlopen, so retain the package's sibling lib directory.
+        SKIP_BUILD_RPATH FALSE
         BUILD_RPATH "$ORIGIN/lib")
 endif()
 
