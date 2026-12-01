@@ -5,6 +5,9 @@
 #include <vector>
 
 #include "gpu/state.h"
+#ifdef NGB_VR
+namespace ngb::vr { struct FrameContext; struct EyeTarget; }
+#endif
 
 namespace gpu {
 
@@ -59,6 +62,7 @@ public:
     virtual void RetainReplayBegin(RetainedFrame&) {}
     virtual void RetainReplayEnd() {}
     virtual void RetainDiscard(std::unique_ptr<RetainedFrame>) {}
+    virtual void RetainEye(const ngb::vr::FrameContext*, const ngb::vr::EyeTarget*) {}
     virtual bool RetainQueryActive() const { return false; }
     virtual uint32_t RetainQueryId() const { return 0; }
 #endif

@@ -291,6 +291,9 @@ mkdir -p -- "$work/package"
 mkdir -- "$package" "$package/licenses"
 cp -- "$build/NinjaGaidenBlack" "$package/NinjaGaidenBlack"
 cp -- "$src/tools/steam_frame/LAUNCH-STEAM-FRAME.sh" "$package/"
+if (( vr )); then
+    cp -- "$src/tools/steam_frame/LAUNCH-STEAM-FRAME-VR.sh" "$package/LAUNCH-STEAM-FRAME.sh"
+fi
 chmod +x "$package/NinjaGaidenBlack" "$package/LAUNCH-STEAM-FRAME.sh"
 if (( vr )); then
     mkdir -p -- "$package/lib"

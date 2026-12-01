@@ -4,6 +4,7 @@
 #
 #   frame.sh install PACKAGE_DIR
 #   frame.sh probe-install PACKAGE_DIR
+#   frame.sh vr-install PACKAGE_DIR
 #   frame.sh claim [MINUTES]
 #   frame.sh probe-claim [MINUTES]
 #   frame.sh start
@@ -12,6 +13,7 @@
 #   frame.sh probe-start
 #   frame.sh probe-stop
 #   frame.sh probe-release
+#   frame.sh vr-claim [MINUTES] | vr-start | vr-stop | vr-release
 #
 # FRAME_HOST (default frame), FRAME_LOCK (default ~/.local/bin/frame-lock.sh),
 # FRAME_SESSION (default ngb-frame), FRAME_PURPOSE.
@@ -26,6 +28,9 @@ if [[ "${1:-}" == probe-* ]]; then
     session_default=ngb-vr-probe
     title=NGBFrameVRProbe
     binary_name=NGBFrameVRProbe
+elif [[ "${1:-}" == vr-* ]]; then
+    session_default=ngb-frame-vr
+    title=NGBFrameVR
 fi
 me="${FRAME_SESSION:-$session_default}"
 purpose="${FRAME_PURPOSE:-}"
@@ -84,6 +89,10 @@ appid() {
 case "${1:-}" in
 probe-*)
     action="${1#probe-}"
+    set -- "$action" "${@:2}"
+    ;;
+vr-*)
+    action="${1#vr-}"
     set -- "$action" "${@:2}"
     ;;
 esac

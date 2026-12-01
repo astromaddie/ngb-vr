@@ -6,6 +6,8 @@ struct VulkanBackend::RetainedDraw {
     std::vector<uint8_t> indices;
     std::array<uint32_t, 16> guest_ranges{};
     bool assembled = false;
+    ngb::vr::NativeCamera native;
+    bool primary = false, programmable = false, fixed_camera = false;
     VkPipeline pipeline = VK_NULL_HANDLE;
     PipeKey pipeline_key{};
     struct Binding {
@@ -48,6 +50,9 @@ struct VulkanBackend::Retained : RetainedFrame {
     RetainedHistory baseline;
     std::deque<RetainedDraw> draws;
     Surface front;
+    ngb::vr::NativeCamera camera;
+    bool has_camera = false;
+    uint64_t camera_hash = 0;
     Image reference;
     uint32_t present = 0;
     uint64_t baseline_hash = 0;
@@ -114,6 +119,7 @@ bool VulkanBackend::InitRetainedSubmission() {
 
 void VulkanBackend::DestroyRetainedSubmission() {
     Submit();
+    for (auto& pins : eye_pins_) pins.clear();
     for (auto& r : graveyard_) {
         if (r.view) d_.vkDestroyImageView(dev_, r.view, nullptr);
         DestroyImage(r.img);
@@ -219,9 +225,27 @@ std::unique_ptr<RetainedFrame> VulkanBackend::RetainBegin() {
 void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
     auto& frame = static_cast<Retained&>(handle);
     frame.front = front;
-    if (frame.check) {
+    // Shadow and reflection cameras keep their own passes. The main camera is
+    // the fixed-function view responsible for most geometry on the front target.
+    std::map<std::array<float, 16>, uint64_t> cameras;
+    for (const auto& draw : frame.draws) if (draw.primary && draw.fixed_camera)
+        cameras[draw.native.view] += std::max(draw.assembly.vertex_count, draw.assembly.index_count);
+    uint64_t most = 0;
+    for (const auto& draw : frame.draws) if (draw.primary && draw.fixed_camera && cameras[draw.native.view] > most) {
+        most = cameras[draw.native.view]; frame.camera = draw.native; frame.has_camera = true;
+    }
+    for (const auto& draw : frame.draws)
+        frame.camera_hash = Hash(&draw.native, sizeof draw.native, frame.camera_hash);
+    if (ngb_vr_enabled() && frame.present % 120 == 0)
+        std::fprintf(stderr, "[xr] native camera frame=%u available=%d groups=%zu vertices=%llu projection=%g,%g,%g,%g\n",
+            frame.present, frame.has_camera, cameras.size(), (unsigned long long)most,
+            frame.camera.projection[0], frame.camera.projection[5], frame.camera.projection[10], frame.camera.projection[14]);
+    const char* freeze = std::getenv("NGB_VR_FREEZE_FILE");
+    if (frame.check || (freeze && access(freeze, F_OK) == 0)) {
         auto* target = EnsureTarget(front, false);
         if (target) CopyRetainedImage(frame.reference, target->img);
+    }
+    if (frame.check) {
         if (std::getenv("NGB_VR_RETAIN_EVICT")) {
             // Exercise the real cache replacement/retirement path. Later
             // canonical draws upload fresh images at these same guest keys;
@@ -276,7 +300,23 @@ void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
     replay_ = true;
     retained_at_ = 0;
     Begin();
+    if (!eye_frame_ || eye_target_->eye == 0) eye_gpu_before_ = gpu_ns_;
+    eye_camera_cached_ = false;
+    if (eye_frame_ && eye_target_->eye == 0) {
+        auto& pins = eye_pins_[slot_];
+        auto pin = [&](const Image& image) { if (image.lifetime) pins.push_back(image.lifetime); };
+        for (const auto& draw : frame.draws) for (const auto& binding : draw.textures) pin(binding.image);
+        for (const auto& [key, target] : frame.baseline.targets_) {
+            pin(target.img); pin(target.ms); pin(target.fb);
+        }
+        for (const auto& image : frame.baseline.continuous_glow_) pin(image);
+        for (const auto& image : frame.baseline.glow_soft_) pin(image);
+        for (const auto* image : {&frame.baseline.glow_avg_, &frame.baseline.quick_background_,
+             &frame.baseline.quick_blur_, &frame.baseline.quick_full_}) pin(*image);
+    }
+    eye_stereo_ = eye_program_ = eye_screen_ = eye_other_ = 0;
     CloneRetainedHistory(*this, frame.baseline);
+    if (eye_frame_ && !eye_frame_->diagnosticIdentity) ClearEyeTargets();
     // Layout transitions on baseline images belong to this queue, but their
     // contents never do. Every replay starts from a new colour/depth working set.
     bound_rt_ = bound_ds_ = draw_rt_ = nullptr;
@@ -304,17 +344,49 @@ void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
 }
 
 void VulkanBackend::RetainReplayEnd() {
+    const auto ending = std::chrono::steady_clock::now();
     auto& frame = *retained_replay_;
+    uint64_t camera_hash = 0;
+    for (const auto& draw : frame.draws) camera_hash = Hash(&draw.native, sizeof draw.native, camera_hash);
+    if (camera_hash != frame.camera_hash) ngb_renderer_fatal("Replay changed its retained native camera snapshot.");
+    EndRendering();
     RetireRetainedHistory(*this);
-    EndFrame();
+    if (!eye_frame_ || eye_target_->eye == 1) EndFrame();
     // The frame's logical clock is immutable; retirement uses the eye context's
-    // own completed submissions, conservatively drained before resource release.
-    Submit();
-    for (auto& retired : graveyard_) {
-        if (retired.view) d_.vkDestroyImageView(dev_, retired.view, nullptr);
-        DestroyImage(retired.img);
+    // own completed submissions. Flat ownership checks drain synchronously.
+    if (!eye_frame_) Submit();
+    const auto submitted = std::chrono::steady_clock::now();
+    if (!eye_frame_) {
+        for (auto& retired : graveyard_) {
+            if (retired.view) d_.vkDestroyImageView(dev_, retired.view, nullptr);
+            DestroyImage(retired.img);
+        }
+        graveyard_.clear();
+    } else if (eye_target_->eye == 1) {
+        // Both eyes were submitted together. EndFrame waited the slot which is
+        // about to be reused, so only that slot's immutable input leases end.
+        eye_pins_[slot_].clear();
+        ++eye_submission_serial_;
+        const uint64_t gpu = gpu_ns_ - eye_gpu_before_;
+        if (gpu) {
+            eye_gpu_sum_ += gpu;
+            eye_gpu_peak_ = std::max(eye_gpu_peak_, gpu);
+            ++eye_gpu_samples_;
+        }
+        if (eye_submission_serial_ % 120 == 0 && eye_gpu_samples_) {
+            std::fprintf(stderr, "[xr] gpu_pair samples=%llu mean_ms=%.3f max_ms=%.3f\n",
+                (unsigned long long)eye_gpu_samples_, eye_gpu_sum_ / 1e6 / eye_gpu_samples_, eye_gpu_peak_ / 1e6);
+            eye_gpu_sum_ = eye_gpu_peak_ = eye_gpu_samples_ = 0;
+        }
     }
-    graveyard_.clear();
+    if (eye_frame_ && ++eye_count_ % 120 < 2) {
+        std::fprintf(stderr, "[xr] eye=%u retained=%u stereo=%u skipped_program=%u skipped_2d=%u skipped_camera=%u identity=%d\n",
+            eye_target_->eye, frame.present, eye_stereo_, eye_program_, eye_screen_, eye_other_,
+            eye_frame_->diagnosticIdentity);
+        std::fprintf(stderr, "[xr] finish_ms submit=%.3f retire=%.3f\n",
+            std::chrono::duration<double,std::milli>(submitted-ending).count(),
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-submitted).count());
+    }
     std::swap(static_cast<RetainedSubmission&>(*this), other_submission_);
     static_cast<RetainedHistory&>(*this) = std::move(canonical_history_);
     replay_ = false;
@@ -448,6 +520,11 @@ uint64_t VulkanBackend::RetainedBaselineHash(Retained& frame) {
 void VulkanBackend::RetainedPresent(const Surface& front) {
     auto& frame = *retained_replay_;
     frame.replays++;
+    if (eye_frame_) {
+        auto* target = EnsureTarget(front, false);
+        if (!target) ngb_renderer_fatal("The retained eye has no front target.");
+        EyePresent(*target);
+    }
     if (!frame.check) return;
     auto* target = EnsureTarget(front, false);
     if (!target || !frame.reference.image) ngb_renderer_fatal("No front image for the retained-frame check.");

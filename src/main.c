@@ -1,3 +1,6 @@
+#ifdef NGB_VR
+#include "vr/lifecycle.h"
+#endif
 /**
  * Ninja Gaiden Black - static recompilation host entry point.
  *
@@ -1478,9 +1481,15 @@ int main(int argc, char **argv)
 #if defined(NGB_NV2A_VK)
     if (s_use_gpu && !s_headless) {
         while (nv2a_window_pump()) {
+#ifdef NGB_VR
+            if (ngb_vr_exiting()) break;
+#endif
             ngb_quick_poll();
             usleep(2000);
         }
+#ifdef NGB_VR
+        ngb_vr_stop();
+#endif
         printf("Window closed.\n");
         fflush(stdout);   /* _exit does not flush: into a pipe (a log through tee) the line was lost, and a closed window looked like a crash */
         _exit(0);

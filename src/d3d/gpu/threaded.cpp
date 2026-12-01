@@ -1,3 +1,7 @@
+#ifdef NGB_VR
+#include "vr/openxr_host.h"
+#include <fstream>
+#endif
 // The renderer behind a recording of the title's calls (docs/renderer.md). The title's thread records each call with
 // what the console takes at call time -- the state that changed, the resource headers it names, its indices and
 // rects, the game's side of it (gpu::Peek) -- and the recording is drawn from: vertex, texture and surface memory are
@@ -161,6 +165,13 @@ class Recorded final : public Backend {
 public:
     Recorded(std::unique_ptr<Backend> inner, bool thread) : inner_(std::move(inner)), ranges_(StateRanges()), thread_(thread) {
         cur_ = NewBatch();
+#ifdef NGB_VR
+        if (ngb_vr_enabled()) ngb::vr::setWake([](void* p) {
+            auto& recorder = *static_cast<Recorded*>(p);
+            std::lock_guard lock(recorder.m_);
+            recorder.cv_.notify_one();
+        }, this);
+#endif
         if (interp_) inner_->SetHold(true);
         if (thread_) {
             g_recorded.store(this);
@@ -629,10 +640,21 @@ private:
         state_ = tape.state;
         headers_ = tape.headers;
         retained_replaying_ = true;
+        const auto start = std::chrono::steady_clock::now();
         inner_->RetainReplayBegin(*tape.resources);
+        const auto prepared = std::chrono::steady_clock::now();
         inner_->UsePeek(tape.peek);
         for (Batch* batch : tape.batches) ExecuteBatch(*batch);
+        const auto drawn = std::chrono::steady_clock::now();
         inner_->RetainReplayEnd();
+        static unsigned measurements = 0;
+        if (ngb_vr_enabled() && ++measurements % 120 == 0) {
+            const auto ended = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[xr] replay_ms prepare=%.3f draw=%.3f finish=%.3f batches=%zu\n",
+                std::chrono::duration<double,std::milli>(prepared-start).count(),
+                std::chrono::duration<double,std::milli>(drawn-prepared).count(),
+                std::chrono::duration<double,std::milli>(ended-drawn).count(), tape.batches.size());
+        }
         retained_replaying_ = false;
         state_ = std::move(saved);
         headers_ = std::move(heads);
@@ -642,13 +664,18 @@ private:
         retained_query_boundary_ = batch->query_end_boundary;
         retained_building_->batches.push_back(batch);
         if (presented_) {
+            const char* freeze_path = std::getenv("NGB_VR_FREEZE_FILE");
+            const bool freeze = freeze_path && std::ifstream(freeze_path).good();
             if (retained_broken_) {
                 DropRetained(retained_building_);
                 retained_broken_ = false;
+            } else if (retained_complete_ && retained_frozen_ && freeze) {
+                DropRetained(retained_building_);
             } else {
                 DropRetained(retained_complete_);
                 retained_complete_ = std::move(retained_building_);
             }
+            retained_frozen_ = freeze;
             presented_ = false;
             retained_batches_ = 0;
         }
@@ -658,6 +685,15 @@ private:
             retained_broken_ = true;
             DropRetained(retained_building_);
         }
+    }
+    void ServiceXr() {
+        ngb::vr::service(retained_complete_ ? +[](void* p, const ngb::vr::FrameContext& frame, const ngb::vr::EyeTarget& target) {
+            auto& recorder = *static_cast<Recorded*>(p);
+            recorder.inner_->RetainEye(&frame, &target);
+            recorder.ReplayRetained();
+            recorder.inner_->RetainEye(nullptr, nullptr);
+            return true;
+        } : nullptr, this);
     }
     void ServiceRetained() {
         if (!retained_complete_) return;
@@ -675,8 +711,9 @@ private:
         }
     }
     const bool retain_check_ = std::getenv("NGB_VR_RETAIN_CHECK") != nullptr;
-    const bool retain_ = std::getenv("NGB_VR_RETAIN") || std::getenv("NGB_VR_RETAIN_CHECK");
+    const bool retain_ = ngb_vr_enabled() || std::getenv("NGB_VR_RETAIN") || std::getenv("NGB_VR_RETAIN_CHECK");
     bool retained_replaying_ = false, retained_broken_ = false;
+    bool retained_frozen_ = false;
     bool retained_query_boundary_ = false;
     uint32_t retained_frame_ = 0, retained_batches_ = 0;
     uint32_t retained_last_query_ = 0;
@@ -686,10 +723,22 @@ private:
     void Run() {
         g_header_view = &headers_;
         for (;;) {
+#ifdef NGB_VR
+            if (ngb_vr_enabled()) {
+                ServiceXr();
+                // A steady stream of XR wakeups can prevent the idle timeout.
+                // Still release guest commands and PFIFO progress between eyes.
+                if (cap_.try_lock()) { Release(); cap_.unlock(); }
+            }
+#endif
             Batch* b = nullptr;
             {
                 std::unique_lock lock(m_);
-                if (!cv_.wait_for(lock, kIdleTake, [&] { return stop_ || !queue_.empty(); })) {
+                if (!cv_.wait_for(lock, kIdleTake, [&] { return stop_ || !queue_.empty()
+#ifdef NGB_VR
+                    || ngb::vr::framePending()
+#endif
+                    ; })) {
                     // nothing handed over for a while: what the title has recorded may be what it waits on
                     lock.unlock();
                     if (g_pace_on) g_pace.idle++;
@@ -702,7 +751,7 @@ private:
                     }
                     continue;
                 }
-                if (queue_.empty()) break;
+                if (queue_.empty()) { if (stop_) break; else continue; }
                 b = queue_.front();
                 queue_.pop_front();
             }
@@ -741,6 +790,8 @@ private:
 #endif
         }
 #ifdef NGB_VR
+        ngb::vr::stopOnRenderer();
+        ngb::vr::setWake(nullptr, nullptr);
         if (retain_) {
             DropRetained(retained_building_);
             DropRetained(retained_complete_);
@@ -2320,6 +2371,9 @@ std::atomic<int> g_interp{0};
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) {
     const char* e = std::getenv("NGB_D3D_THREAD");
     bool thread = !(e && !std::strcmp(e, "capture"));
+#ifdef NGB_VR
+    thread |= ngb_vr_enabled();
+#endif
     return std::make_unique<Recorded>(std::move(inner), thread);
 }
 

@@ -51,7 +51,16 @@ namespace ngb::vr
         FrameTiming timing;
         LocatedViews views;
         std::array<EyeMatrices, 2> eyes{};
+        bool diagnosticIdentity = false;
+        bool diagnosticCapture = false;
     };
+
+    struct NativeCamera {
+        // The game's row-vector D3D matrices. Keep this exact pair with its draws.
+        std::array<float, 16> view{}, projection{};
+    };
+    bool makeNativeEye(const NativeCamera &native, const Pose &origin, const View &eye,
+                       float worldUnitsPerMeter, NativeCamera &out) noexcept;
 
     class XrInterface
     {
@@ -91,4 +100,8 @@ namespace ngb::vr
                          EyeMatrices &matrices) noexcept;
     FrameResult runFrame(XrInterface &xr, RenderFrame render, void *user, float worldUnitsPerMeter = 1.0f,
                          float nearPlane = 0.05f, float farPlane = 1000.0f);
+    // A waiter may hand off one timing token; begin, locate, draw and submit stay
+    // on the renderer thread and use this exact token throughout.
+    FrameResult runWaitedFrame(XrInterface &xr, const FrameTiming &timing, RenderFrame render, void *user,
+                              float worldUnitsPerMeter = 1.0f, float nearPlane = 0.05f, float farPlane = 1000.0f);
 }

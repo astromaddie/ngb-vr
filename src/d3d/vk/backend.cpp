@@ -1,3 +1,6 @@
+#ifdef NGB_VR
+#include "vr/openxr_host.h"
+#endif
 // The renderer on Vulkan (docs/renderer.md): the state the title handed Direct3D (gpu/state.h)
 // drawn with shaders gpu/shaders.cpp writes. Modelled on SCDA-XBERecomp's gpu/d3d12.cpp (see
 // NOTICE), without its Splinter Cell specifics (HDR, ambient occlusion, SMAA).
@@ -751,6 +754,9 @@ public:
     void RetainReplayBegin(RetainedFrame&) override;
     void RetainReplayEnd() override;
     void RetainDiscard(std::unique_ptr<RetainedFrame>) override;
+    void RetainEye(const ngb::vr::FrameContext* frame, const ngb::vr::EyeTarget* target) override {
+        eye_frame_ = frame; eye_target_ = target;
+    }
     bool RetainQueryActive() const override { return vis_on_; }
     uint32_t RetainQueryId() const override { return vis_on_ ? vis_test_ : 0; }
 #endif
@@ -837,6 +843,21 @@ private:
     Retained* retained_replay_ = nullptr;
     RetainedDraw* retained_draw_ = nullptr;
     size_t retained_at_ = 0;
+    const ngb::vr::FrameContext* eye_frame_ = nullptr;
+    const ngb::vr::EyeTarget* eye_target_ = nullptr;
+    ngb::vr::Pose eye_origin_;
+    bool eye_origin_ready_ = false;
+    uint64_t eye_count_ = 0, eye_gpu_before_ = 0;
+    uint64_t eye_gpu_sum_ = 0, eye_gpu_peak_ = 0, eye_gpu_samples_ = 0;
+    std::set<VkImage> eye_images_seen_;
+    uint32_t eye_stereo_ = 0, eye_program_ = 0, eye_screen_ = 0, eye_other_ = 0;
+    bool PrepareEyeDraw(const RetainedDraw&);
+    ngb::vr::NativeCamera draw_eye_camera_, last_native_camera_;
+    bool draw_eye_camera_valid_ = false, eye_camera_cached_ = false;
+    uint32_t eye_submission_serial_ = 0;
+    std::vector<std::shared_ptr<char>> eye_pins_[2];
+    void EyePresent(Target&);
+    void ClearEyeTargets();
     std::unordered_map<uint32_t, uint32_t> retained_query_expected_;
     RetainedHistory canonical_history_;
     RetainedSubmission other_submission_;
@@ -1317,6 +1338,7 @@ private:
 
 #ifdef NGB_VR
 #include "retained.inc"
+#include "stereo.inc"
 #endif
 
 int VulkanBackend::RetainedSetting(int which) const {
@@ -1501,8 +1523,15 @@ void VulkanBackend::ReadQuality() {
 
 void VulkanBackend::QueueSubmit(const VkSubmitInfo& si, VkFence fence) {
     if (shared_) nv2a_vk_queue_lock();
+#ifdef NGB_VR
+    const VkResult result = d_.vkQueueSubmit(queue_, 1, &si, fence);
+#else
     d_.vkQueueSubmit(queue_, 1, &si, fence);
+#endif
     if (shared_) nv2a_vk_queue_unlock();
+#ifdef NGB_VR
+    if (result != VK_SUCCESS) ngb_renderer_fatal("The renderer could not submit its Vulkan commands.");
+#endif
 }
 
 bool VulkanBackend::Init(uint32_t, uint32_t) {
@@ -1614,6 +1643,9 @@ bool VulkanBackend::Init(uint32_t, uint32_t) {
     Barrier(nullcube_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Barrier(null3d_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     CacheOpen();
+#ifdef NGB_VR
+    if (ngb_vr_enabled() && (!shared_ || !ngb::vr::attach(inst_, phys_, dev_, qfam_, vkGetInstanceProcAddr))) return false;
+#endif
     return true;
 }
 
@@ -1839,7 +1871,12 @@ void VulkanBackend::EndFrame() {
     ring_epoch_++;
     // what the finished frames last used
     for (size_t i = 0; i < graveyard_.size();) {
-        if (graveyard_[i].frame + 2 <= frame_ + 1
+        if (graveyard_[i].frame + 2 <=
+#ifdef NGB_VR
+            (eye_frame_ ? eye_submission_serial_ : frame_) + 1
+#else
+            frame_ + 1
+#endif
 #ifdef NGB_VR
             && graveyard_[i].img.lifetime.use_count() <= 1
 #endif
@@ -2079,7 +2116,11 @@ void VulkanBackend::SyncReplayTargets() {
 }
 
 void VulkanBackend::Retire(Image& img, VkImageView extra) {
-    graveyard_.push_back({img, extra, frame_});
+    graveyard_.push_back({img, extra,
+#ifdef NGB_VR
+        eye_frame_ ? eye_submission_serial_ :
+#endif
+        frame_});
     img = Image{};
 }
 
@@ -2228,6 +2269,14 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
             t->drawn = true;
             t->ms_stale = t->samples > 1;
         }
+#ifdef NGB_VR
+        if (eye_frame_) {
+            Retire(old.img);
+            Retire(old.ms);
+            Retire(old.fb);
+            return t;
+        }
+#endif
         Submit();
         if (shared_) nv2a_vk_queue_lock();
         d_.vkDeviceWaitIdle(dev_);   // the presenter may still be reading the old one
@@ -3680,6 +3729,9 @@ void VulkanBackend::CaptureQuick(QuickPeek& q) {
 }
 
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
+#ifdef NGB_VR
+    draw_eye_camera_valid_ = false;
+#endif
     if (!pk_given_) CapturePeek(s, pk_);
     st_.draws++;
 #ifdef NGB_VR
@@ -3693,6 +3745,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         retained_draw_ = &retained_replay_->draws[retained_at_++];
         if (!retained_draw_->assembled) { st_.noasm++; return; }
         retained_draw_->Restore(asm_);
+        if (eye_frame_ && !PrepareEyeDraw(*retained_draw_)) return;
     } else {
         if (retaining_) {
             retaining_->draws.emplace_back();
@@ -3721,6 +3774,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (rt && ds && (rt->img.w != ds->img.w || rt->img.h != ds->img.h || rt->samples != ds->samples))
         ds = nullptr;                                  // as BeginRendering has it
     if (!rt && !ds) { st_.notarget++; return; }
+#ifdef NGB_VR
+    if (retaining_ && retained_draw_ && !retained_replay_) {
+        retained_draw_->native = {s.transforms[2], s.transforms[3]};
+        retained_draw_->primary = rt && rt->gw >= 640 && rt->gh >= 448;
+        retained_draw_->programmable = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
+        retained_draw_->fixed_camera = !retained_draw_->programmable && !asm_.pretransformed &&
+            std::abs(s.transforms[3][11]) > 0.5f && std::abs(s.transforms[3][15]) < 0.001f;
+    }
+#endif
     if (ContinuousGlowEnabled()) InvalidateContinuousGlow(s.rt.data);
     SparkEndpoint spark_ends[2]{};
     SparkQuadVertex spark_vertices[6]{};
@@ -4757,14 +4819,25 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
     if (!prog && !a.pretransformed) {
+        const auto* view = &s.transforms[2];
+        const auto* projection = &s.transforms[3];
+#ifdef NGB_VR
+        if (draw_eye_camera_valid_) { view = &draw_eye_camera_.view; projection = &draw_eye_camera_.projection; }
+#endif
         float wv[16], wvp[16], full[16];
-        MatMul(s.transforms[256].data(), s.transforms[2].data(), wv);
-        MatMul(wv, s.transforms[3].data(), wvp);
+        MatMul(s.transforms[256].data(), view->data(), wv);
+        MatMul(wv, projection->data(), wvp);
         const auto& v = s.viewport;
         float sx = float(v.w) / gw, sy = float(v.h) / gh;
         // half a console pixel right and down: its pixel centres are whole coordinates (gpu/shaders.cpp)
         float ox = (2.0f * v.x + v.w + 1.0f) / gw - 1, oy = 1 - (2.0f * v.y + v.h + 1.0f) / gh;
         float vpm[16] = {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, v.max_z - v.min_z, 0, ox, oy, v.min_z, 1};
+#ifdef NGB_VR
+        if (eye_frame_ && retained_draw_->primary && !eye_frame_->diagnosticIdentity) {
+            vpm[0] = vpm[5] = 1;
+            vpm[12] = vpm[13] = 0;
+        }
+#endif
         MatMul(wvp, vpm, full);
         Transpose(full, c.wvp);
         Transpose(wv, c.wv);
@@ -4774,13 +4847,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         if (fk.blend) {
             for (int m = 0; m < 4; m++) {
                 float wvm[16], nm[16] = {};
-                MatMul(s.transforms[256 + size_t(m)].data(), s.transforms[2].data(), wvm);
+                MatMul(s.transforms[256 + size_t(m)].data(), view->data(), wvm);
                 Transpose(wvm, c.wvb[m]);
                 InverseTranspose3x3(wvm, nm);
                 Transpose(nm, c.wvbn[m]);
             }
             float pvm[16];
-            MatMul(s.transforms[3].data(), vpm, pvm);
+            MatMul(projection->data(), vpm, pvm);
             Transpose(pvm, c.pv);
         }
         for (int t = 0; t < 4; t++) Transpose(s.transforms[16 + size_t(t)].data(), c.tm[t]);
@@ -4789,7 +4862,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         c.mat[4][0] = s.material[16];
         Color(s.rs[kRsAmbient], c.amb);
         for (int i = 0; i < 8; i++)
-            if ((fk.types >> (i * 2)) & 3) LightToView(s.lights[size_t(i)], s.transforms[2].data(), c.lt[i]);
+            if ((fk.types >> (i * 2)) & 3) LightToView(s.lights[size_t(i)], view->data(), c.lt[i]);
     }
     VkDeviceSize vc;
     if (points && !prog) {   // the point sizes for PointHlsl, in registers fixed function leaves unused
