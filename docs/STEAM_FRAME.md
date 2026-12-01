@@ -138,3 +138,9 @@ ctest --test-dir build/vr-host-checks --output-on-failure
 ```
 
 On 2026-12-01 the host checks passed 1/1 and the clean AArch64 package passed ELF validation. The final 30.02-second run used Steam title `NGBFrameVRProbe`, app ID `2191671308`, and presented 2153 frames. The runtime recommended 1728x1728 per eye and selected `VK_FORMAT_R8G8B8A8_SRGB` (43), with three swapchain images per eye. The refresh-rate extension reported 120 Hz, while predicted frame periods settled to 13.889 ms (72 Hz) after four startup frames. Those rates differed in this run. The predicted-time counter recorded five startup skips and none from frame 5 onward. OpenXR ended the session cleanly with `result=ok`. See [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md) for the measured poses, FOVs and log excerpt. No eye images were captured.
+
+### Rounds 2 and 3 Ownership Gate, 2026-12-01
+
+I stopped the rounds 2 and 3 implementation at the agreed renderer-rewrite gate after tracing `31afc5d`. The existing tape doesn't own all draw inputs, and replay shares canonical visibility-query and presentation state. For example, an eye replay between a canonical visibility test's begin and end would add its draws to the guest's query. Safe 60 Hz game / 72 Hz eye replay needs immutable resource versions, retained target baselines and separate canonical/eye frame contexts first. The fixed-function camera matrices are available per draw; camera recovery isn't the blocker.
+
+The detailed source evidence and required ownership changes are in [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md#rounds-2-and-3-ownership-gate). The existing bridge checks passed 1/1 with GCC 13.3.0. This update changes documentation only. `NGBFrameVR` stereo packaging and XR integration remain open; there are no gameplay eye captures or stereo performance numbers. The probe's 72 Hz result above is not a game-rendering measurement.
