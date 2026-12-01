@@ -98,3 +98,43 @@ Turnip (Mesa 27.0.0-devel, Adreno 750, Vulkan 1.4.363) has everything both rende
 
 - Controller bindings for the Frame's controllers, then VR.
 - The arcade programs (NinjaTrilogy, NinjaTomoe) aren't in the package yet: run `tools/pipeline_trilogy.sh` and `tools/pipeline_trilogy.sh tomoe`, then build and ship them beside the game.
+
+## VR bring-up
+
+Updated 2026-12-01.
+
+`NGB_VR` is off by default and only works with the Steam Frame Vulkan build. It adds the renderer-facing `ngb_vr_bridge` target and the standalone `NGBFrameVRProbe`. The bridge has no generated-game includes, so the probe can be built before the disc is available. The game renderer is still mono at this point; later rounds will consume the bridge for stereo rendering.
+
+From WSL, build a probe package without the disc:
+
+```sh
+NGB_FRAME_ZIG=/path/to/zig-0.16/zig tools/steam_frame/build.sh --vr-probe
+```
+
+The package lands under `~/build/ngb-frame/package/NGBFrameVRProbe-<build-id>`. This path reuses the pinned OpenXR SDK 1.1.63 loader, builds it for AArch64 and includes it beside the probe. The loader is loaded only by the probe. The Frame runtime must offer `XR_KHR_vulkan_enable` and `XR_KHR_vulkan_enable2`; the first supplies the runtime's required Vulkan extension lists and the second creates the Vulkan device and session. `tools/steam_frame/build.sh --vr` enables `NGB_VR` for a Frame game build too; with generated game code present it packages the game, probe and loader together.
+
+Install the package and launch its Steam shortcut so SteamVR gives it the OpenXR session. The helper has a separate booking identity for the probe:
+
+```sh
+export FRAME_PURPOSE="<your session name>: NGB VR probe"
+export FRAME_SESSION=ngb-vr-probe
+tools/steam_frame/frame.sh probe-install ~/build/ngb-frame/package/NGBFrameVRProbe-<build-id>
+tools/steam_frame/frame.sh probe-claim 15
+tools/steam_frame/frame.sh probe-start
+tools/steam_frame/frame.sh probe-stop
+tools/steam_frame/frame.sh probe-release
+```
+
+The probe runs for 30 seconds by default. Its command line accepts `--seconds N` for 1 to 3600 seconds; the helper-created Steam shortcut uses the default. Right A on the Frame controller exits early. Startup requires the Frame controller profile extension and its right A click binding, and reports an error if either is missing. The run returns failure if it never begins an XR frame or doesn't finish `xrEndSession` cleanly.
+
+Its logs include the recommended and selected eye sizes, swapchain formats, offered and current refresh rate, every predicted display time and period, both located eye poses and asymmetric FOVs, and frame gaps inferred from predicted-time jumps. A frame gap isn't the compositor's own reprojection counter. The probe writes stderr to `NGBFrameVRProbe.log` in its working directory; set `NGB_VR_PROBE_LOG` to choose another path.
+
+The pure bridge checks need no disc, headset, OpenXR SDK or Vulkan runtime:
+
+```sh
+cmake -S tools/vr -B build/vr-host-checks
+cmake --build build/vr-host-checks
+ctest --test-dir build/vr-host-checks --output-on-failure
+```
+
+On 2026-12-01 the host checks passed 1/1 and the clean AArch64 package passed ELF validation. The final 30.02-second run used Steam title `NGBFrameVRProbe`, app ID `2191671308`, and presented 2153 frames. The runtime recommended 1728x1728 per eye and selected `VK_FORMAT_R8G8B8A8_SRGB` (43), with three swapchain images per eye. The refresh-rate extension reported 120 Hz, while predicted frame periods settled to 13.889 ms (72 Hz) after four startup frames. Those rates differed in this run. The predicted-time counter recorded five startup skips and none from frame 5 onward. OpenXR ended the session cleanly with `result=ok`. See [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md) for the measured poses, FOVs and log excerpt. No eye images were captured.

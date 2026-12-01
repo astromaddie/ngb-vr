@@ -3,10 +3,15 @@
 # Device changes and launches follow the shared booking in steam-frame-porting.
 #
 #   frame.sh install PACKAGE_DIR
+#   frame.sh probe-install PACKAGE_DIR
 #   frame.sh claim [MINUTES]
+#   frame.sh probe-claim [MINUTES]
 #   frame.sh start
 #   frame.sh stop
 #   frame.sh release
+#   frame.sh probe-start
+#   frame.sh probe-stop
+#   frame.sh probe-release
 #
 # FRAME_HOST (default frame), FRAME_LOCK (default ~/.local/bin/frame-lock.sh),
 # FRAME_SESSION (default ngb-frame), FRAME_PURPOSE.
@@ -14,11 +19,18 @@ set -euo pipefail
 
 host="${FRAME_HOST:-frame}"
 lock="${FRAME_LOCK:-$HOME/.local/bin/frame-lock.sh}"
-me="${FRAME_SESSION:-ngb-frame}"
-purpose="${FRAME_PURPOSE:-}"
+session_default=ngb-frame
 title=NGBFrame
+binary_name=NinjaGaidenBlack
+if [[ "${1:-}" == probe-* ]]; then
+    session_default=ngb-vr-probe
+    title=NGBFrameVRProbe
+    binary_name=NGBFrameVRProbe
+fi
+me="${FRAME_SESSION:-$session_default}"
+purpose="${FRAME_PURPOSE:-}"
 dir="/home/steamos/devkit-game/$title"
-binary="$dir/NinjaGaidenBlack"
+binary="$dir/$binary_name"
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 remote() { ssh -n -o ConnectTimeout=10 "$host" "$@"; }
@@ -70,13 +82,30 @@ appid() {
 }
 
 case "${1:-}" in
+probe-*)
+    action="${1#probe-}"
+    set -- "$action" "${@:2}"
+    ;;
+esac
+
+case "${1:-}" in
 install)
     package="${2:?package directory required}"
-    [[ -x "$package/NinjaGaidenBlack" && -x "$package/LAUNCH-STEAM-FRAME.sh" &&
-       -f "$package/BUILD-METADATA.json" ]] || {
-        echo "Not an NGB Frame package: $package" >&2
-        exit 2
-    }
+    if [[ "$title" == NGBFrameVRProbe ]]; then
+        [[ -x "$package/NGBFrameVRProbe" && -f "$package/lib/libopenxr_loader.so.1" &&
+           -f "$package/BUILD-METADATA.json" ]] || {
+            echo "Not an NGB Frame VR probe package: $package" >&2
+            exit 2
+        }
+        shortcut_argv='["NGBFrameVRProbe"]'
+    else
+        [[ -x "$package/NinjaGaidenBlack" && -x "$package/LAUNCH-STEAM-FRAME.sh" &&
+           -f "$package/BUILD-METADATA.json" ]] || {
+            echo "Not an NGB Frame package: $package" >&2
+            exit 2
+        }
+        shortcut_argv='["LAUNCH-STEAM-FRAME.sh"]'
+    fi
     claim 15
     trap '"$lock" release "$me"' EXIT INT TERM
     guard
@@ -84,7 +113,7 @@ install)
     [[ -z "$running" ]] || { echo "Ninja Gaiden Black is running; stop it before installing over it: $running" >&2; exit 1; }
     rsync -a --delete "$package/" "$host:$dir/"
     if ! appid >/dev/null 2>&1; then
-        parms="{\"gameid\":\"$title\",\"directory\":\"$dir\",\"force_appid\":\"\",\"argv\":[\"LAUNCH-STEAM-FRAME.sh\"],\"env\":{},\"settings\":{\"steam_play\":\"0\",\"compat_tool\":\"SteamLinuxRuntime_4-arm64\"},\"lepton_args\":\"\"}"
+        parms="{\"gameid\":\"$title\",\"directory\":\"$dir\",\"force_appid\":\"\",\"argv\":$shortcut_argv,\"env\":{},\"settings\":{\"steam_play\":\"0\",\"compat_tool\":\"SteamLinuxRuntime_4-arm64\"},\"lepton_args\":\"\"}"
         remote "python3 ~/devkit-utils/steam-client-create-shortcut --parms '$parms'"
     fi
     read -r id gameid < <(appid)
@@ -98,7 +127,7 @@ start)
     ours
     guard
     running="$(remote "pgrep -f '^$binary' || true")"
-    [[ -z "$running" ]] || { echo "Ninja Gaiden Black is already running: $running" >&2; exit 1; }
+    [[ -z "$running" ]] || { echo "$title is already running: $running" >&2; exit 1; }
     read -r id gameid < <(appid)
     remote "printf 'steam://rungameid/%s\n' '$gameid' > ~/.steam/steam.pipe"
     echo "Started $title through Steam."
@@ -108,7 +137,7 @@ stop)
     pids="$(remote "pgrep -f '^$binary' || true" | tr '\n' ' ')"
     if [[ -n "${pids// /}" ]]; then
         remote "kill $pids; sleep 3; pgrep -f '^$binary' >/dev/null && kill -9 $pids || true"
-        echo "Stopped Ninja Gaiden Black: $pids"
+        echo "Stopped $title: $pids"
     fi
     ;;
 release)
