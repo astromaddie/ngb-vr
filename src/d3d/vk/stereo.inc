@@ -204,11 +204,16 @@ bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
         return value ? std::clamp(float(std::atof(value)), 0.01f, 10000.0f) : 1.0f;
     }();
     if (draw.extra && cinema) return false;   // the cinema is the game's own view; its culling is complete
+    // Round 6: the main camera's draws are seen from the camera part of the way
+    // between two retained frames. Each draw's own camera stays the source of
+    // its programmable correction (makeClipCorrection).
+    const auto& shown = show_camera_on_ && !cinema && draw.native.view == retained_replay_->camera.view &&
+        draw.native.projection == retained_replay_->camera.projection ? show_camera_ : draw.native;
     if (draw.extra) {
         bool admitted=false, parent=false;
         for (const auto& view:eye_frame_->views.eyes) {
             ngb::vr::NativeCamera camera;
-            if (!ngb::vr::makeNativeEye(draw.native,eye_origin_,view,scale,camera))
+            if (!ngb::vr::makeNativeEye(shown,eye_origin_,view,scale,camera))
                 ngb_renderer_fatal("The VR visibility camera is invalid.");
             admitted|=ngb::vr::visibleSphere(camera,draw.bounds.sphere);
             parent|=ngb::vr::visibleSphere(camera,draw.bounds.parent);
@@ -230,7 +235,7 @@ bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
             }();
             if (!ngb::vr::makeCinemaEye(draw.native, eye_target_->eye, 0.5f * separation * scale, distance * scale, draw_eye_camera_))
                 ngb_renderer_fatal("The native camera could not produce a cinema eye.");
-        } else if (!ngb::vr::makeNativeEye(draw.native, eye_origin_, eye_frame_->views.eyes[eye_target_->eye], scale, draw_eye_camera_))
+        } else if (!ngb::vr::makeNativeEye(shown, eye_origin_, eye_frame_->views.eyes[eye_target_->eye], scale, draw_eye_camera_))
             ngb_renderer_fatal("The native camera could not produce a finite eye view.");
         last_native_camera_ = draw.native;
         eye_camera_cached_ = true;

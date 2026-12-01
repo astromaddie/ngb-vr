@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dlfcn.h>
 #include <mutex>
 #include <string>
@@ -955,6 +956,8 @@ public:
             XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
             XrFrameState state{XR_TYPE_FRAME_STATE};
             const XrResult result = m_xr.waitFrame(m_session, &wait, &state);
+            timespec waited_at{};
+            clock_gettime(CLOCK_MONOTONIC, &waited_at);
             lock.lock();
             pending_begun = false;
             if (XR_SUCCEEDED(result) && !stop_waits) {
@@ -965,7 +968,8 @@ public:
             }
             inflight = false;
             wait_failed = XR_FAILED(result) || !pending_begun;
-            pending = {state.predictedDisplayTime, state.predictedDisplayPeriod, state.shouldRender == XR_TRUE};
+            pending = {state.predictedDisplayTime, state.predictedDisplayPeriod, state.shouldRender == XR_TRUE,
+                       int64_t(waited_at.tv_sec) * 1000000000 + waited_at.tv_nsec};
             ready.store(true, std::memory_order_release);
             if (wake) wake(wake_user);
         }
@@ -1072,7 +1076,7 @@ public:
         // for a HUD-off comparison of the same world eyes.
         static const char* hud_off = std::getenv("NGB_VR_HUD_OFF_FILE");
         const bool hidden = hud_off && access(hud_off, F_OK) == 0;
-        const auto plan = render && hud_query ? hud_query(render_user) : ngb::vr::HudPlan{};
+        const auto plan = render && hud_query ? hud_query(render_user, frame.timing) : ngb::vr::HudPlan{};
         latchScene(plan, frame.views);
         if (!captures_due.empty() && captures_due.front() <= Clock::now()) {
             captures_due.erase(captures_due.begin());

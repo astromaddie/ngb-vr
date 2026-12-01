@@ -397,24 +397,89 @@ Search all generated files for `BCD2F0`, `BCD2F4`, `BCD2F8`, `BCD2FC` and calls
 to `001CB730`, `00311AF0`, `00311D10`, rather than limiting the search to the
 camera builder. Keep the generated source outside Git.
 
-## Round 6: Presentation Gate
+## Round 6: Predicted-Time Presentation
 
-Updated 2026-12-02. Round 6 remains pending until round 5 passes and is committed.
-Fresh tracked eyes still replay the newest completed 60 Hz game frame.
+Updated 2026-12-02.
 
-The interpolation adapter needs producer timestamps separate from renderer
-publication time, a conversion from XR predicted time to the same monotonic
-clock, and one retained pair and fraction latched for both eyes. Cuts, broken
-tapes and freeze transitions need a coherent snapshot fallback. Guest vblank,
-audio and input clocks stay unchanged.
+The world used to move in 60 Hz steps shown 6 of every 5 refreshes: each display frame redrew the newest retained game frame, so one refresh in six repeated a frame. Now each display frame shows the game a short delay behind its predicted display time, part of the way between two retained frames. The guest isn't paced or changed. The vblank clock, audio and input are the flat game's.
 
-The flat interpolation path can't be enabled unchanged for retained eyes.
-`ReplayDraw` blends programmable position constants, while eye correction uses
-the retained draw's exact native VP inverse. The sampled destination camera
-must stay separate from that source camera. Retained input-assembler buffers
-also bypass the flat path's guest-header redirects, so CPU mesh interpolation
-needs to operate on compatible owned buffers. No display-cadence improvement
-is claimed here.
+### How It Works
+
+Every `Present` the title records carries `nv2a_vblank_us`, the monotonic time of the vblank its frame was made in, and the retained frame keeps it. The renderer keeps the newest frame and the four before it. Once per display frame, in the scene query before any target is drawn, `PresentClock` (`src/vr/bridge.cpp`) turns the predicted display time into a game time. XR time here isn't the monotonic clock (it sits about 3.9 s off), so the offset is learned from the monotonic time the wait returned, keeping the earliest return. The delay follows how late new frames actually become available: the worst of the last 180 frames, plus their spacing, less a display period, plus 3 ms. It rises at most 1 ms a frame and falls 0.1 ms a frame, and a frame more than 60 ms late counts as a stall and never raises it. `pickPresent` then picks the two frames either side of that game time and one fraction, for both eyes, the HUD and the scene latch. It never extrapolates: past the newest frame it shows the newest, before the oldest the oldest.
+
+The pair is matched with the flat interpolation's own `Match()`, run at seal against the frame published before. The eyes are built from the main camera part of the way between the two frames' cameras (`LerpMatrix`, the place along the line and the turn along the arc). Each draw keeps its own camera as the source of its correction, so a programmable draw maps through its own exact VP inverse into the shown camera (`RetainShowCamera`). Fixed-function draws lerp their worlds, texture scrolls and texture factor. CPU-moved meshes (Ryu's cloth) lerp positions and normals from the two frames' own copies, handed to the backend for that draw (`RetainVertices`); Chapter 1 lerped 234,646 such draws with none missed. Vertex shader draws stay as drawn, since their constants carry their own camera.
+
+The newer frame is shown as drawn, still with fresh head poses, when the pair crosses a cut (round 8's mark), a scene change, the cinema, a dropped or frozen tape, or when `Match()` rejects it. HUD, panel and cinema are still drawn once per game frame from the shown frame.
+
+`NGB_VR_INTERP=0` turns it off. `NGB_VR_INTERP_OFF_FILE` switches it off while the file exists, for A/B runs in one session. `NGB_VR_CADENCE_LOG` writes the shown frame, pair, fraction, delay and camera place and forward for every display frame. `NGB_VR_INTERP_FRACTION_FILE` forces the newest pair to a fixed fraction (test only).
+
+### Cadence
+
+Chapter 1, one run, the shown camera's step from one display frame to the next while Ryu walks and the camera turns. A step under a tenth of the local mean counts as a repeat. `cadence.py` in the scratch run directory repeats this.
+
+| Chapter 1, 72 Hz | Interpolation off | On |
+| --- | --- | --- |
+| Moving, repeated frames | 29.9% of 588 | 3.7% of 1548 |
+| Moving, step spread (median CV) | 0.707 | 0.297 |
+| Turning, repeated frames | 18.9% of 456 | 5.7% of 1380 |
+| Turning, step spread (median CV) | 0.450 | 0.306 |
+
+Off, a sample window reads 1.71, 1.53, 0, 1.37, ... 0, ...: a dropped step every five or six refreshes. On, 81% of world display frames blended two frames, 10% found no newer frame yet and 8.5% fell before the oldest kept one. Those are what's left of the repeats. The delay ran 20 to 98 ms, median 44 ms, so game motion trails the display by about that while head tracking stays fresh. The renderer's frame arrival jitters by more than a game frame here, which is why the delay is that long.
+
+A capture blended at fraction 0.39 (`r6-chapter/blend-0.39-eyes.png`) shows Ryu, his cloth and the cliff whole in both eyes, nothing doubled or torn. Ten live captures landed on blended frames. Captures at the cutscene and pause transitions all showed the newer frame as drawn (`from=0` in `[xr-interp] capture`), and the log shows no blend across any scene change.
+
+### Cost and Parity
+
+GPU for both eyes and the HUD averaged 6.77 ms in Chapter 1 play, against round 8's 7.1 to 7.4 ms; nothing new runs on the GPU. Eye fps in play averaged 68.9 with 256 missed over the stretch, against round 8's steady 72; that window included captures, a freeze and a pause.
+
+Game time isn't clean yet. In the same run the game averaged 57.5 fps with interpolation off and 53.5 fps with it on in the comparable walking windows, and run 2 showed the same direction. Matching, vertex copies and per-draw lerps run on the renderer thread, which also executes the game's batches, so that time can hold the guest's GPU progress up. The guest's clock and code aren't changed; it's renderer-thread contention. Round 8's capture run had 53.5 fps in the same stretch, so captures cost too, and I haven't separated the two. The dojo comparison run didn't reach the fight (its menu path stopped on a panel), so there's no combat cadence or flat-vs-VR frame count yet. Audio played to SDL's dummy device into a WAV with no problems logged; I didn't compare it to a flat run.
+
+### Menus
+
+Start in Chapter 1 play opens the game's own pause menu, a full opaque screen, so it goes on the panel with black around it, as the flat frame shows (`r6-chapter-run1/review/xr-119403312088934-review.png`). With `quick_menu_scale = 100` in the test title's settings, D-pad Up opens the Quick Menu over the world: the panel shows the game's blurred picture over the dimmed stereo world (`r6-chapter-run2/review/xr-120016284958626-review.png`). The Quick Menu's own cards were missing from the panel; the correction pass below fixes that. The save statue and the shop aren't reached by these scripts.
+
+### Correction Pass
+
+Updated 2026-12-02, same day. The first pass cost game frames and its delay was too long for a combat game, and the Quick Menu's cards were missing from the panel.
+
+`NGB_VR_INTERP_OFF_FILE` now switches the whole path off from the next frame, noting and matching included, so its A/B windows compare against round 8's renderer exactly. The renderer-thread work got cheaper. Both eyes share one set of lerps per display frame, and each draw only lerps the worlds it uses. Fixed-function draws no longer copy all 192 shader constants when noted. Vertex shader draws get match keys of their own, since they're never lerped, so `Match()` skips their constant comparisons. The CPU-moved meshes' bytes move into the frame rather than being copied, and their lerped buffers are reused. The delay now follows the 95th percentile of recent lateness instead of the worst, so a rare hitch repeats a frame rather than delaying every frame.
+
+Clean A/B runs in Chapter 1, no captures or other diagnostics, the same walk and turn pattern in alternating 15 s windows (`ab.py` in the scratch run directory):
+
+| Chapter 1 | First pass, on | First pass, off | Correction, on | Correction, off |
+| --- | --- | --- | --- | --- |
+| Game fps, steady windows | 54.3, 57.2, 58.2 | 56.9, 52.4, 57.3 | 56.9, 58.7, 59.4 | 60.0, 59.9 |
+| Eye fps, missed | 72.01, 0 | 72.00, 0 | 72.01, 0 | 72.00, 0 |
+| Moving frames repeating a step | 3.7% | 21.3% | 3.9% | 19.6% |
+| Renderer-thread replay per display frame | 8.2 ms | 6.2 ms | 7.0 ms | 6.0 ms |
+
+The first window after the load into play (42 to 49 fps either way) isn't in the steady figures. Noting costs about 15 ms and sealing about 34 ms per second of play. The flat title held 60 fps in this stretch in round 3; I didn't rerun it.
+
+Where the lateness comes from, per frame, from its vblank to the first display frame that could show it: the guest takes 5.6 ms median (p90 6.5) to record its present, the renderer 4 to 8 ms to seal it, and waiting for a display frame up to 10 ms. In steady play that adds to about 20 ms at p90. The renderer part spikes to 30 to 45 ms in some interpolated windows, which is renderer-thread contention, not the guest. Captures added more in the first pass.
+
+The delay still isn't down to a game frame plus a few ms. It reached its floor of about 25 ms (p10) in calm stretches, but the median over the run was 70 ms, because the renderer spikes raise it quickly and it comes down 0.1 ms a frame. A delay near 25 ms is what the steady lateness needs; holding it there needs the renderer spikes gone, or a faster way down at the cost of more repeated frames after each hitch.
+
+Quick Menu: `RetainPanelQuick` draws the Quick Menu's cards onto the panel's copy of the frame once that frame's quick state is in use, as the flat presenter does in `Present`. The panel now matches the flat frame, cards included, over the dimmed world (`r6-ab/review/xr-122493215365456-review.png`).
+
+### Matching Worker
+
+Updated 2026-12-02, same day. The renderer thread that runs the game's batches now does no more with interpolation on than off. For each canonical draw it only copies the state the matching reads (`VrNote`) and, for a CPU-moved mesh, its vertices, which exist only then. At seal it hands the frame's notes to a worker thread (`VrWorker`). The worker builds the draw keys, runs `Match()` and fills the frame's `VrPairData`, then marks it ready. The worker owns everything `Match()` reads and writes in the VR title; the flat interpolation that shares those members never runs there. A display frame only blends a pair whose data is ready; otherwise it shows the newer frame as drawn (`matching` in the log, 1.5% of world frames).
+
+The delay now follows the 95th percentile of the last 60 frames (a second) and comes down 0.6 ms a frame, so it's back within a second or two of a hitch. The game runs about 4% slow in the headset while it comes down.
+
+Same clean A/B in Chapter 1 as above:
+
+| Chapter 1 | On | Off |
+| --- | --- | --- |
+| Game fps per window | 59.5, 58.7, 57.0, 57.2 | 58.8, 58.1, 57.8 |
+| Game fps overall | 58.10 | 58.23 |
+| Eye fps, missed | 72.00, 0 | 72.00, 0 |
+| Renderer replay per display frame | 6.96 ms | 7.22 ms |
+| Moving frames repeating a step | 2.7% | 25.4% |
+
+The renderer thread's own share is now about 3 ms a second of noting and under 1 ms of sealing; the worker spends about 25 ms a second matching.
+
+The delay target isn't met. Its median was 55 ms (p25 28, p75 75, p10 26); it was at or under 30 ms 27% of the time and under 40 ms 39%. In steady play a frame's lateness is about 6 ms in the guest, 3 to 8 ms in the renderer and up to 10 ms waiting for a display frame, which needs a delay of about 25 ms. But 66 of 124 two-second windows had a renderer hitch over 20 ms, with interpolation on or off; the game itself dips to 43 to 48 fps in those windows either way. Each hitch raises the delay for a second or two. Keeping it near 25 ms through them would mean repeating frames at every hitch instead. The hitches are the next thing to find, not more estimator tuning.
 
 ## Round 7: HUD Layer
 
@@ -621,6 +686,6 @@ A pass requires all 37 samples, exact button/axis values, neutral focus loss, re
 
 ## Later Rounds
 
-Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; pause and the Quick Menu still need a device capture.
+Round 6 interpolates the world between retained frames at predicted display time; its delay is still longer than a game frame because of renderer-thread spikes. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; round 6 captured pause and the Quick Menu.
 
 The game camera's angles and height are unchanged. World scale is still a startup override; a live setting remains later work. The reached waterfall and dojo effects are covered, but I haven't established coverage of other water and haze areas from this inventory alone.

@@ -6,7 +6,7 @@
 
 #include "gpu/state.h"
 #ifdef NGB_VR
-namespace ngb::vr { struct FrameContext; struct EyeTarget; }
+namespace ngb::vr { struct FrameContext; struct EyeTarget; struct NativeCamera; }
 #endif
 
 namespace gpu {
@@ -72,6 +72,9 @@ struct RetainedFrame {
     float hud_aspect = 16.0f / 9.0f;
     uint8_t crosshair = 0;
     float aim_right_tan = 0, aim_down_tan = 0, crosshair_tan = 0;
+    // Round 6: the main world camera its draws used (valid with world), for
+    // presentation interpolation between two retained frames.
+    std::array<float, 16> camera_view{}, camera_projection{};
 };
 struct VrBounds { std::array<float,4> sphere{}, parent{}; };
 #endif
@@ -90,6 +93,16 @@ public:
     virtual bool RetainQueryActive() const { return false; }
     virtual uint32_t RetainQueryId() const { return 0; }
     virtual void RetainExtra(const State&, uint32_t, uint32_t, const uint8_t*, const VrBounds&) {}
+    // Round 6. The camera the eyes are built from for draws of the replayed
+    // frame's main camera (null: its own). Each draw keeps its own camera as
+    // the source of its correction.
+    virtual void RetainShowCamera(const ngb::vr::NativeCamera*) {}
+    // Round 6. For the next replayed draw, vertex bytes standing in for the
+    // guest buffer starting at base (a CPU-moved mesh part of the way).
+    virtual void RetainVertices(const uint8_t*, const uint8_t*, size_t) {}
+    // Round 6. After the frame's quick menu is in use: a panel's copy of the
+    // frame gets the Quick Menu's cards, as the flat presenter draws them.
+    virtual void RetainPanelQuick(RetainedFrame&) {}
 #endif
     // the game's side of a call (Peek) and of a frame (QuickPeek), on the title's thread; and given back before
     // the call is drawn -- from then on the backend takes nothing itself

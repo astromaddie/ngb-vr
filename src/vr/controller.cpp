@@ -1,6 +1,7 @@
 #include "vr/controller.h"
 #include "vr/lifecycle.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -112,9 +113,12 @@ extern "C" void ngb_vr_input_observe(const XBOX_INPUT_STATE* state, int raw) {
     const auto& p = state->Gamepad;
     if (!std::memcmp(&last[!!raw].Gamepad, &p, sizeof p)) return;
     last[!!raw] = *state;
-    std::fprintf(stderr, "[xr-pad] %s packet=%u buttons=%04x analog=%u,%u,%u,%u,%u,%u,%u,%u sticks=%d,%d,%d,%d\n",
+    // t_us (monotonic) lets a scripted run compare when the game read each change.
+    const long long t_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::fprintf(stderr, "[xr-pad] %s packet=%u buttons=%04x analog=%u,%u,%u,%u,%u,%u,%u,%u sticks=%d,%d,%d,%d t_us=%lld\n",
         raw ? "raw" : "game", state->dwPacketNumber, p.wButtons,
         p.bAnalogButtons[0], p.bAnalogButtons[1], p.bAnalogButtons[2], p.bAnalogButtons[3],
         p.bAnalogButtons[4], p.bAnalogButtons[5], p.bAnalogButtons[6], p.bAnalogButtons[7],
-        p.sThumbLX, p.sThumbLY, p.sThumbRX, p.sThumbRY);
+        p.sThumbLX, p.sThumbLY, p.sThumbRX, p.sThumbRY, t_us);
 }
