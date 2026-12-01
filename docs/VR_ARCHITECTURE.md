@@ -436,7 +436,30 @@ Game time isn't clean yet. In the same run the game averaged 57.5 fps with inter
 
 ### Menus
 
-Start in Chapter 1 play opens the game's own pause menu, a full opaque screen, so it goes on the panel with black around it, as the flat frame shows (`r6-chapter-run1/review/xr-119403312088934-review.png`). With `quick_menu_scale = 100` in the test title's settings, D-pad Up opens the Quick Menu over the world: the panel shows the game's blurred picture over the dimmed stereo world (`r6-chapter-run2/review/xr-120016284958626-review.png`). The Quick Menu's own cards are missing from the panel. The flat presenter draws them after the frame (`QuickMenu` in `Present`), and the panel copies the frame at seal, before that. That's a real defect, not fixed here. The save statue and the shop aren't reached by these scripts.
+Start in Chapter 1 play opens the game's own pause menu, a full opaque screen, so it goes on the panel with black around it, as the flat frame shows (`r6-chapter-run1/review/xr-119403312088934-review.png`). With `quick_menu_scale = 100` in the test title's settings, D-pad Up opens the Quick Menu over the world: the panel shows the game's blurred picture over the dimmed stereo world (`r6-chapter-run2/review/xr-120016284958626-review.png`). The Quick Menu's own cards were missing from the panel; the correction pass below fixes that. The save statue and the shop aren't reached by these scripts.
+
+### Correction Pass
+
+Updated 2026-12-02, same day. The first pass cost game frames and its delay was too long for a combat game, and the Quick Menu's cards were missing from the panel.
+
+`NGB_VR_INTERP_OFF_FILE` now switches the whole path off from the next frame, noting and matching included, so its A/B windows compare against round 8's renderer exactly. The renderer-thread work got cheaper. Both eyes share one set of lerps per display frame, and each draw only lerps the worlds it uses. Fixed-function draws no longer copy all 192 shader constants when noted. Vertex shader draws get match keys of their own, since they're never lerped, so `Match()` skips their constant comparisons. The CPU-moved meshes' bytes move into the frame rather than being copied, and their lerped buffers are reused. The delay now follows the 95th percentile of recent lateness instead of the worst, so a rare hitch repeats a frame rather than delaying every frame.
+
+Clean A/B runs in Chapter 1, no captures or other diagnostics, the same walk and turn pattern in alternating 15 s windows (`ab.py` in the scratch run directory):
+
+| Chapter 1 | First pass, on | First pass, off | Correction, on | Correction, off |
+| --- | --- | --- | --- | --- |
+| Game fps, steady windows | 54.3, 57.2, 58.2 | 56.9, 52.4, 57.3 | 56.9, 58.7, 59.4 | 60.0, 59.9 |
+| Eye fps, missed | 72.01, 0 | 72.00, 0 | 72.01, 0 | 72.00, 0 |
+| Moving frames repeating a step | 3.7% | 21.3% | 3.9% | 19.6% |
+| Renderer-thread replay per display frame | 8.2 ms | 6.2 ms | 7.0 ms | 6.0 ms |
+
+The first window after the load into play (42 to 49 fps either way) isn't in the steady figures. Noting costs about 15 ms and sealing about 34 ms per second of play. The flat title held 60 fps in this stretch in round 3; I didn't rerun it.
+
+Where the lateness comes from, per frame, from its vblank to the first display frame that could show it: the guest takes 5.6 ms median (p90 6.5) to record its present, the renderer 4 to 8 ms to seal it, and waiting for a display frame up to 10 ms. In steady play that adds to about 20 ms at p90. The renderer part spikes to 30 to 45 ms in some interpolated windows, which is renderer-thread contention, not the guest. Captures added more in the first pass.
+
+The delay still isn't down to a game frame plus a few ms. It reached its floor of about 25 ms (p10) in calm stretches, but the median over the run was 70 ms, because the renderer spikes raise it quickly and it comes down 0.1 ms a frame. A delay near 25 ms is what the steady lateness needs; holding it there needs the renderer spikes gone, or a faster way down at the cost of more repeated frames after each hitch.
+
+Quick Menu: `RetainPanelQuick` draws the Quick Menu's cards onto the panel's copy of the frame once that frame's quick state is in use, as the flat presenter does in `Present`. The panel now matches the flat frame, cards included, over the dimmed world (`r6-ab/review/xr-122493215365456-review.png`).
 
 ## Round 7: HUD Layer
 
@@ -643,6 +666,6 @@ A pass requires all 37 samples, exact button/axis values, neutral focus loss, re
 
 ## Later Rounds
 
-Round 6 interpolates the world between retained frames at predicted display time; its renderer-thread cost and the Quick Menu cards on the panel are open. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; round 6 captured pause and the Quick Menu.
+Round 6 interpolates the world between retained frames at predicted display time; its delay is still longer than a game frame because of renderer-thread spikes. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; round 6 captured pause and the Quick Menu.
 
 The game camera's angles and height are unchanged. World scale is still a startup override; a live setting remains later work. The reached waterfall and dojo effects are covered, but I haven't established coverage of other water and haze areas from this inventory alone.

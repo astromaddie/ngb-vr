@@ -79,8 +79,8 @@ namespace
             previous_old = kept.back();
         }
         char name[160];
-        std::snprintf(name, sizeof name, "%s: every settled display frame blends two game frames (%d of %d)", label, blends, blends + others);
-        check(others == 0, name);
+        std::snprintf(name, sizeof name, "%s: at least 99%% of settled display frames blend two game frames (%d of %d)", label, blends, blends + others);
+        check(others * 100 <= blends + others, name);   // (the 95th percentile delay lets a rare late frame repeat)
         std::snprintf(name, sizeof name, "%s: the shown game time steps evenly (%.3f..%.3f ms)", label, step_min / 1e6, step_max / 1e6);
         check(step_min > display_ns - 1'100'000 && step_max < display_ns + 1'100'000, name);
         std::snprintf(name, sizeof name, "%s: newest-frame presentation repeats frames (%.3f..%.3f ms)", label, old_min / 1e6, old_max / 1e6);

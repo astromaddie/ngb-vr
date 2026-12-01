@@ -100,6 +100,9 @@ public:
     // Round 6. For the next replayed draw, vertex bytes standing in for the
     // guest buffer starting at base (a CPU-moved mesh part of the way).
     virtual void RetainVertices(const uint8_t*, const uint8_t*, size_t) {}
+    // Round 6. After the frame's quick menu is in use: a panel's copy of the
+    // frame gets the Quick Menu's cards, as the flat presenter draws them.
+    virtual void RetainPanelQuick(RetainedFrame&) {}
 #endif
     // the game's side of a call (Peek) and of a frame (QuickPeek), on the title's thread; and given back before
     // the call is drawn -- from then on the backend takes nothing itself

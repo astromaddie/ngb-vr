@@ -3,6 +3,9 @@
 #include <fstream>
 #include <unistd.h>
 extern "C" volatile int64_t nv2a_vblank_us;   // xboxrecomp nv2a_host.c: when the last vblank began (monotonic us)
+static inline int64_t VrNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 #endif
 // The renderer behind a recording of the title's calls (docs/renderer.md). The title's thread records each call with
 // what the console takes at call time -- the state that changed, the resource headers it names, its indices and
@@ -98,6 +101,7 @@ struct Cmd {
 #ifdef NGB_VR
     VrBounds bounds;
     int64_t vblank_us = 0;   // a Present's: the vblank its frame was made in (round 6)
+    int64_t record_ns = 0;   // ... and when the title recorded it (monotonic)
 #endif
 };
 
@@ -318,6 +322,7 @@ public:
             c.s1 = front;
 #ifdef NGB_VR
             c.vblank_us = __atomic_load_n(&nv2a_vblank_us, __ATOMIC_ACQUIRE);
+            c.record_ns = VrNowNs();
 #endif
             c.quick = int32_t(cur_->quick.size());
             cur_->quick.emplace_back();
@@ -638,6 +643,7 @@ private:
         std::array<std::array<float, 16>, 4> tm;   // texture matrices 16-19
         uint32_t tfactor = 0, vb = 0, fvf = 0;
         bool vs = false;
+        uint8_t worlds = 1;                        // the worlds it uses (D3DRS_VERTEXBLEND)
     };
     struct VrVertices {
         uint32_t lo = 0, hi = 0, stride = 0;
@@ -652,6 +658,7 @@ private:
         std::unique_ptr<RetainedFrame> resources;
         uint32_t frame = 0;
         int64_t stamp_ns = 0;             // the vblank it was made in
+        int64_t record_ns = 0, seal_ns = 0, seen_ns = 0;   // recorded, sealed, first offered to a display frame
         uint32_t prev_frame = 0;          // the published frame it was paired with (0 none)
         bool pair_ok = false;             // Match found it a continuation, no cut
         std::vector<VrLerpDraw> draws;
@@ -667,7 +674,17 @@ private:
     }
     void BeginRetained() {
         if (retained_building_) return;
-        if (vr_interp_) {   // (the frame's draws are noted from here)
+        if (vr_interp_) {
+            // NGB_VR_INTERP_OFF_FILE switches the whole round 6 path off from the
+            // next frame, the noting and matching too, for A/B cost runs.
+            static const char* off_file = std::getenv("NGB_VR_INTERP_OFF_FILE");
+            const bool active = !(off_file && access(off_file, F_OK) == 0);
+            if (active != vr_active_) {
+                VrForgetPair();
+                vr_active_ = active;
+            }
+        }
+        if (vr_active_) {   // (the frame's draws are noted from here)
             cur_draws_.clear();
             cur_vb_.clear();
             frame_targets_.clear();
@@ -728,7 +745,7 @@ private:
                 DropRetained(retained_building_);
                 VrForgetPair();
             } else {
-                if (vr_interp_) {
+                if (vr_active_) {
                     VrSealPair(*retained_building_);
                     if (retained_complete_) retained_older_.push_back(std::move(retained_complete_));
                     while (retained_older_.size() > kVrOlder) {
@@ -737,6 +754,8 @@ private:
                     }
                 } else {
                     DropRetained(retained_complete_);
+                    for (auto& older : retained_older_) DropRetained(older);
+                    retained_older_.clear();
                 }
                 retained_complete_ = std::move(retained_building_);
             }
@@ -757,7 +776,7 @@ private:
     // with the flat interpolation's own matching (Match), and keep what the
     // replay needs. A dropped or frozen frame between them breaks the pair.
     void VrForgetPair() {
-        if (!vr_interp_) return;
+        if (!vr_active_) return;
         prev_draws_.clear();
         prev_vb_.clear();
         cur_draws_.clear();
@@ -766,6 +785,7 @@ private:
         vr_prev_frame_ = 0;
     }
     void VrSealPair(RetainedTape& tape) {
+        const int64_t started = VrNowNs();
         const bool paired = vr_prev_frame_ != 0 && !prev_draws_.empty() && !cur_draws_.empty();
         tape.pair_ok = paired && Match();
         tape.prev_frame = paired ? vr_prev_frame_ : 0;
@@ -784,16 +804,22 @@ private:
             o.vb = d.vb;
             o.fvf = d.fvf;
             o.vs = d.vs;
+            const uint32_t v = d.vblend;
+            o.worlds = uint8_t(v >= 1 && v <= 6 ? (v & 1 ? (v + 3) / 2 : v / 2 + 1) : 1);
         }
-        for (const auto& [vb, copy] : cur_vb_)
-            tape.vertices[vb] = VrVertices{copy.lo, copy.hi, copy.stride, copy.host, copy.bytes};
+        // The frame takes its CPU-moved meshes' bytes; nothing compares them
+        // again (Match's still-frame test then sees no copies and blends a
+        // still pair, which draws the same picture).
+        for (auto& [vb, copy] : cur_vb_)
+            tape.vertices[vb] = VrVertices{copy.lo, copy.hi, copy.stride, copy.host, std::move(copy.bytes)};
         prev_draws_.swap(cur_draws_);
-        prev_vb_.swap(cur_vb_);
+        prev_vb_.clear();
         cur_draws_.clear();
         cur_vb_.clear();
         frame_targets_.clear();
         vr_prev_frame_ = tape.frame;
         ++(tape.pair_ok ? vr_sealed_paired_ : vr_sealed_unpaired_);
+        vr_seal_ns_ += VrNowNs() - started;
     }
 
     // Round 6. Once per display frame, before its targets: which retained
@@ -804,8 +830,17 @@ private:
         vr_shown_ = retained_complete_.get();
         vr_from_ = nullptr;
         vr_t_ = 1;
-        vr_lerped_.clear();
+        ++vr_pick_serial_;
         if (!vr_shown_) return;
+        const int64_t pick_started = VrNowNs();
+        if (!retained_complete_->seen_ns) {
+            // How this frame's lateness splits: the guest after its vblank, the
+            // renderer after the title recorded it, and the wait for a display frame.
+            auto& t = *retained_complete_;
+            t.seen_ns = pick_started;
+            if (vr_late_.size() < 4096 && t.record_ns && t.seal_ns && t.stamp_ns)
+                vr_late_.push_back({t.record_ns - t.stamp_ns, t.seal_ns - t.record_ns, t.seen_ns - t.seal_ns});
+        }
         const char* why = "newest";
         std::vector<RetainedTape*> tapes;
         for (auto& older : retained_older_) tapes.push_back(older.get());
@@ -819,7 +854,7 @@ private:
         }
         int64_t sample = 0;
         ngb::vr::PresentPick pick;
-        if (!vr_interp_ || (off_file && access(off_file, F_OK) == 0)) {
+        if (!vr_active_ || (off_file && access(off_file, F_OK) == 0)) {
             why = "off";
             ++vr_counts_[0];
         } else if (forced >= 0 && tapes.size() >= 2) {
@@ -898,13 +933,42 @@ private:
                          vr_clock_.leadNs / 1e6, (unsigned long long)vr_sealed_paired_, (unsigned long long)vr_sealed_unpaired_,
                          tapes.size());
             for (auto& n : vr_counts_) n = 0;
+            // Renderer-thread time spent on round 6 in the window, and the
+            // lateness split (median and max, ms) of the frames that arrived.
+            auto ms = [](uint64_t ns) { return ns / 1e6; };
+            std::fprintf(stderr, "[xr-interp] thread_ms note=%.2f seal=%.2f replay=%.2f pick=%.2f over 2 s\n",
+                         ms(vr_note_ns_), ms(vr_seal_ns_), ms(vr_replay_ns_), ms(vr_pick_ns_));
+            vr_note_ns_ = vr_seal_ns_ = vr_replay_ns_ = vr_pick_ns_ = 0;
+            if (!vr_late_.empty()) {
+                for (int k = 0; k < 3; ++k) {
+                    std::vector<int64_t> v;
+                    for (const auto& l : vr_late_) v.push_back(l[size_t(k)]);
+                    std::sort(v.begin(), v.end());
+                    vr_late_split_[k][0] = v[v.size() / 2] / 1e6;
+                    vr_late_split_[k][1] = v[v.size() * 9 / 10] / 1e6;
+                    vr_late_split_[k][2] = v.back() / 1e6;
+                }
+                std::fprintf(stderr, "[xr-interp] late_ms frames=%zu guest=%.2f/%.2f/%.2f renderer=%.2f/%.2f/%.2f display=%.2f/%.2f/%.2f (median/p90/max)\n",
+                             vr_late_.size(), vr_late_split_[0][0], vr_late_split_[0][1], vr_late_split_[0][2],
+                             vr_late_split_[1][0], vr_late_split_[1][1], vr_late_split_[1][2],
+                             vr_late_split_[2][0], vr_late_split_[2][1], vr_late_split_[2][2]);
+                vr_late_.clear();
+            }
         }
+        vr_pick_ns_ += VrNowNs() - pick_started;
     }
     // Round 6. A draw of the shown frame, part of the way from its pair in the
     // older frame: worlds, texture scrolls, the texture factor and a CPU-moved
     // mesh's vertices, as the flat ReplayDraw lerps them. View and projection
     // stay this draw's own; the backend builds the eyes from the shown camera.
     // Vertex shader draws stay as drawn (their constants carry their camera).
+    // One draw's state part of the way, made once per display frame and shared
+    // by both eyes (the lerps are the costly part, not the draw).
+    struct VrLerped {
+        uint64_t key = 0;
+        std::array<std::array<float, 16>, 4> w, tm;
+        uint32_t tfactor = 0;
+    };
     void VrReplayDraw(const Cmd& c, const uint8_t* data) {
         const size_t i = vr_draw_at_++;
         const RetainedTape& y = *vr_shown_;
@@ -914,45 +978,58 @@ private:
             inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
             return;
         }
+        const int64_t started = VrNowNs();
         const VrLerpDraw& was = x.draws[size_t(j)];
         const VrLerpDraw& now = y.draws[i];
         const float t = vr_t_;
-        auto lerp = [t](float a, float b) { return a == b ? b : a + (b - a) * t; };
-        for (size_t k = 0; k < 4; k++) LerpMatrix(was.w[k], now.w[k], t, 1, state_.transforms[256 + k]);
-        for (size_t m = 0; m < 4; m++) {
-            if (was.tm[m] == now.tm[m]) continue;
-            bool place_only = true;
-            const size_t at[4] = {8, 9, 12, 13};
-            for (size_t e = 0; e < 16 && place_only; e++)
-                if (e != 8 && e != 9 && e != 12 && e != 13 && was.tm[m][e] != now.tm[m][e]) place_only = false;
-            auto& o = state_.transforms[16 + m];
-            if (!place_only) {
-                for (size_t e = 0; e < 16; e++) o[e] = lerp(was.tm[m][e], now.tm[m][e]);
-                continue;
+        if (vr_lerps_.size() < y.draws.size()) vr_lerps_.resize(y.draws.size());
+        VrLerped& l = vr_lerps_[i];
+        const uint64_t key = VrLerpKey() | 1;
+        if (l.key != key) {
+            l.key = key;
+            auto lerp = [t](float a, float b) { return a == b ? b : a + (b - a) * t; };
+            l.w = now.w;
+            for (size_t k = 0; k < now.worlds && k < 4; k++) LerpMatrix(was.w[k], now.w[k], t, 1, l.w[k]);
+            l.tm = now.tm;
+            for (size_t m = 0; m < 4; m++) {
+                if (was.tm[m] == now.tm[m]) continue;
+                bool place_only = true;
+                const size_t at[4] = {8, 9, 12, 13};
+                for (size_t e = 0; e < 16 && place_only; e++)
+                    if (e != 8 && e != 9 && e != 12 && e != 13 && was.tm[m][e] != now.tm[m][e]) place_only = false;
+                auto& o = l.tm[m];
+                if (!place_only) {
+                    for (size_t e = 0; e < 16; e++) o[e] = lerp(was.tm[m][e], now.tm[m][e]);
+                    continue;
+                }
+                float d[4];
+                bool scroll = true;
+                for (int k = 0; k < 4; k++) {
+                    d[k] = now.tm[m][at[k]] - was.tm[m][at[k]];
+                    d[k] -= std::round(d[k]);
+                    if (std::fabs(d[k]) > 0.2f) scroll = false;
+                    float cell = std::fabs(now.tm[m][(k & 1) ? 5 : 0]);
+                    if (d[k] != 0 && cell < 0.999f && std::fabs(std::fabs(d[k]) - cell) < 1e-3f) scroll = false;
+                }
+                if (!scroll) continue;
+                for (int k = 0; k < 4; k++) o[at[k]] = now.tm[m][at[k]] - d[k] * (1.0f - t);
             }
-            float d[4];
-            bool scroll = true;
-            for (int k = 0; k < 4; k++) {
-                d[k] = now.tm[m][at[k]] - was.tm[m][at[k]];
-                d[k] -= std::round(d[k]);
-                if (std::fabs(d[k]) > 0.2f) scroll = false;
-                float cell = std::fabs(now.tm[m][(k & 1) ? 5 : 0]);
-                if (d[k] != 0 && cell < 0.999f && std::fabs(std::fabs(d[k]) - cell) < 1e-3f) scroll = false;
+            l.tfactor = now.tfactor;
+            bool tf_step = was.tfactor != now.tfactor;
+            for (int sh = 0; sh < 32 && tf_step; sh += 8)
+                if (std::abs(int((was.tfactor >> sh) & 0xFF) - int((now.tfactor >> sh) & 0xFF)) > 64) tf_step = false;
+            if (tf_step) {
+                uint32_t v = 0;
+                for (int sh = 0; sh < 32; sh += 8) {
+                    float a0 = float((was.tfactor >> sh) & 0xFF), b0 = float((now.tfactor >> sh) & 0xFF);
+                    v |= uint32_t(std::clamp(lerp(a0, b0) + 0.5f, 0.0f, 255.0f)) << sh;
+                }
+                l.tfactor = v;
             }
-            if (!scroll) continue;
-            for (int k = 0; k < 4; k++) o[at[k]] = now.tm[m][at[k]] - d[k] * (1.0f - t);
         }
-        bool tf_step = was.tfactor != now.tfactor;
-        for (int sh = 0; sh < 32 && tf_step; sh += 8)
-            if (std::abs(int((was.tfactor >> sh) & 0xFF) - int((now.tfactor >> sh) & 0xFF)) > 64) tf_step = false;
-        if (tf_step) {
-            uint32_t v = 0;
-            for (int sh = 0; sh < 32; sh += 8) {
-                float a0 = float((was.tfactor >> sh) & 0xFF), b0 = float((now.tfactor >> sh) & 0xFF);
-                v |= uint32_t(std::clamp(lerp(a0, b0) + 0.5f, 0.0f, 255.0f)) << sh;
-            }
-            state_.rs[kRsTextureFactor] = v;
-        }
+        for (size_t k = 0; k < 4; k++) state_.transforms[256 + k] = l.w[k];
+        for (size_t m = 0; m < 4; m++) state_.transforms[16 + m] = l.tm[m];
+        state_.rs[kRsTextureFactor] = l.tfactor;
         bool vertices = false;
         if (i < y.dyn.size() && y.dyn[i]) {
             const VrVertices* lerped = VrLerpedVertices(was, now, t);
@@ -961,6 +1038,7 @@ private:
                 vertices = true;
             }
         }
+        vr_replay_ns_ += uint64_t(VrNowNs() - started);
         inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
         if (vertices) inner_->RetainVertices(nullptr, nullptr, 0);
         for (size_t k = 0; k < 4; k++) state_.transforms[256 + k] = now.w[k];
@@ -970,9 +1048,13 @@ private:
     // A CPU-moved mesh's buffer part of the way (LerpedVertices on the frames'
     // own copies), made once per display frame and buffer.
     const VrVertices* VrLerpedVertices(const VrLerpDraw& was, const VrLerpDraw& now, float t) {
-        auto done = vr_lerped_.find(now.vb);
-        if (done != vr_lerped_.end()) return done->second.bytes.empty() ? nullptr : &done->second;
+        // Made once per display frame and buffer; the bytes' storage is reused.
         VrVertices& out = vr_lerped_[now.vb];
+        uint64_t& made = vr_lerped_made_[now.vb];
+        const uint64_t key = VrLerpKey() | 1;
+        if (made == key) return out.host ? &out : nullptr;
+        made = key;
+        out.host = nullptr;
         auto c = vr_shown_->vertices.find(now.vb);
         auto p = vr_from_->vertices.find(was.vb);
         if (c == vr_shown_->vertices.end() || p == vr_from_->vertices.end() || c->second.stride != p->second.stride ||
@@ -982,11 +1064,12 @@ private:
         size_t floats = (now.fvf & 0x00E) == 0x002 ? ((now.fvf & 0x010) ? 6 : 3) : 0;
         if (floats * 4 > cc.stride) floats = 0;
         if (!floats) return nullptr;
-        out.host = cc.host;
+        out.host = cc.host;   // (set last: a failed make leaves it null)
         out.stride = cc.stride;
         out.lo = cc.lo;
         out.hi = cc.hi;
-        out.bytes.assign(size_t(cc.hi) * cc.stride, 0);
+        out.bytes.resize(size_t(cc.hi) * cc.stride);
+        std::memset(out.bytes.data(), 0, size_t(cc.lo) * cc.stride);
         std::memcpy(out.bytes.data() + size_t(cc.lo) * cc.stride, cc.bytes.data(), cc.bytes.size());
         const uint32_t lo = std::max(cc.lo, pc.lo), hi = std::min(cc.hi, pc.hi);
         for (uint32_t v = lo; v < hi; v++) {
@@ -1095,6 +1178,14 @@ private:
     uint64_t vr_counts_[8] = {};
     uint64_t vr_sealed_paired_ = 0, vr_sealed_unpaired_ = 0;
     std::unordered_map<uint32_t, VrVertices> vr_lerped_;
+    std::unordered_map<uint32_t, uint64_t> vr_lerped_made_;
+    std::vector<VrLerped> vr_lerps_;
+    uint64_t vr_pick_serial_ = 0;   // one per display frame's pick: what the shared lerps were made for
+    uint64_t VrLerpKey() const { return vr_pick_serial_ << 1; }
+    bool vr_active_ = vr_interp_;
+    uint64_t vr_note_ns_ = 0, vr_seal_ns_ = 0, vr_replay_ns_ = 0, vr_pick_ns_ = 0;
+    std::vector<std::array<int64_t, 3>> vr_late_;
+    double vr_late_split_[3][3] = {};
 #endif
 
     void Run() {
@@ -1744,9 +1835,21 @@ private:
         d.key = (dbg_ & 64) ? d.key3   // (a test: as before, the targets not told apart)
                             : (d.key3 ^ (slot + 1)) * 0x100000001b3ull;
         d.vs = (state_.vs_handle & 1) != 0;
+#ifdef NGB_VR
+        // Round 6 never lerps a vertex shader draw, so it never needs a pair:
+        // keys of its own skip the costly constant comparisons in Match.
+        if (retain_ && d.vs) {
+            static uint64_t unique = 0;
+            d.key = d.key2 = d.key3 = d.key4 = d.key5 = d.key6 = 0x5653000000000000ull | ++unique;
+        }
+#endif
         d.reads = d.vs && state_.vs ? Reads(*state_.vs, sh.vs) : nullptr;
         d.divides = d.vs && state_.vs && Divides(*state_.vs, sh.vs);
         for (int i = 0; i < 6; i++) d.m[size_t(i)] = state_.transforms[kLerpMatrices[i]];
+#ifdef NGB_VR
+        // (round 6: only a vertex shader draw's constants are ever compared)
+        if (d.vs || !retain_)
+#endif
         d.c = state_.vsc;
         for (size_t t = 0; t < 4; t++) d.tm[t] = state_.transforms[16 + t];
         d.tfactor = state_.rs[kRsTextureFactor];
@@ -2621,7 +2724,11 @@ private:
                     VrReplayDraw(c, data);
                     break;
                 }
-                if (vr_interp_ && !retained_replaying_) NoteDraw(c.a, c.b, c.c, c.d ? data : nullptr);
+                if (vr_active_ && !retained_replaying_) {
+                    const int64_t at = VrNowNs();
+                    NoteDraw(c.a, c.b, c.c, c.d ? data : nullptr);
+                    vr_note_ns_ += uint64_t(VrNowNs() - at);
+                }
 #endif
                 if (interp_ && pictures_ != 1) NoteDraw(c.a, c.b, c.c, c.d ? data : nullptr);   // (none between: not noted)
                 inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
@@ -2644,10 +2751,15 @@ private:
                 }
                 if (retain_) {
                     retained_building_->stamp_ns = c.vblank_us * 1000;
+                    retained_building_->record_ns = c.record_ns;
+                    retained_building_->seal_ns = VrNowNs();
                     inner_->RetainSeal(*retained_building_->resources, c.s1);
                 }
 #endif
                 inner_->UseQuick(b.quick[size_t(c.quick)]);
+#ifdef NGB_VR
+                if (retain_ && retained_building_) inner_->RetainPanelQuick(*retained_building_->resources);
+#endif
                 inner_->Present(c.s1);
                 presented_ = true;
                 break;

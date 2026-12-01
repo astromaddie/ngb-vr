@@ -164,8 +164,13 @@ namespace ngb::vr
             lastNewestNs = newestNs;
         }
         if (!needCount) return;
-        int64_t need = 0;
-        for (std::size_t i = 0; i < needCount; ++i) need = std::max(need, needs[i]);
+        // The 95th percentile, not the worst: a renderer hitch now and then
+        // shows the newest frame twice rather than delaying every frame for it.
+        std::array<int64_t, 180> sorted;
+        std::copy(needs.begin(), needs.begin() + std::ptrdiff_t(needCount), sorted.begin());
+        const std::size_t at = needCount * 95 / 100;
+        std::nth_element(sorted.begin(), sorted.begin() + std::ptrdiff_t(at), sorted.begin() + std::ptrdiff_t(needCount));
+        const int64_t need = sorted[at];
         const int64_t target = std::clamp(need + margin, least, most);
         // At most 1 ms a frame up and 0.1 ms down (under 1% of the game's
         // speed at 72 Hz), so the game's motion never jumps.

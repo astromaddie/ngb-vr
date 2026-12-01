@@ -779,6 +779,7 @@ public:
         show_camera_on_ = camera != nullptr;
         if (camera) show_camera_ = *camera;
     }
+    void RetainPanelQuick(RetainedFrame&) override;
     void RetainVertices(const uint8_t* base, const uint8_t* bytes, size_t size) override {
         vertex_base_ = base; vertex_bytes_ = bytes; vertex_size_ = size;
     }

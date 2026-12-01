@@ -512,6 +512,19 @@ void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
     retained_draw_ = nullptr;
 }
 
+// Round 6. The panel copies the frame at seal, before Present draws the Quick
+// Menu's cards over it; they're drawn onto the copy here, once the frame's own
+// quick menu state is in use (UseQuick), so the panel shows what the flat game does.
+void VulkanBackend::RetainPanelQuick(RetainedFrame& handle) {
+    auto& frame = static_cast<Retained&>(handle);
+    if (frame.present_as != kPresentPanel || !frame.reference.image) return;
+    if (!qk_.percent || qk_.layer.size() != size_t(NGB_QUICK_WIDTH) * NGB_QUICK_HEIGHT) return;
+    EndRendering();
+    QuickMenu(frame.reference);
+    static unsigned told = 0;
+    if (told++ % 120 == 0) std::fprintf(stderr, "[xr-scene] quick menu cards on the panel frame=%u\n", frame.present);
+}
+
 void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
     auto& frame = static_cast<Retained&>(handle);
     // This completed frame's uploads and baseline were submitted by Present.
