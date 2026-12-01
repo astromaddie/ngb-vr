@@ -274,6 +274,8 @@ The evidence is under the task scratch directory, `D:/code/ngb-vr/.claude/scratc
 
 To repeat the source checks, configure and run `tools/vr` as above. The two host tests cover the bridge, the production shader translator and analyzer, scene-coordinate preservation, and homogeneous near-plane behavior. `ngb_vr_program_checks <inventory/*.txt>` feeds reached shader tokens back through the same analyzer. No game tokens belong in the test source.
 
+The final source checks passed 2/2. With `NGB_VR=OFF`, all 205 compiler commands are byte-identical to `a9c5631`, and the complete flat Frame game builds. The comparison uses the same source/build paths and toolchain, swapping only the changed tracked source files in a private build copy. The flat title was not reinstalled.
+
 ## Later Rounds
 
 Round 5 needs wider guest visibility: the eye FOV can expose geometry that the original game camera culled. Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 needs a semantic HUD plane, including the health and mission text currently skipped. Round 8 needs frame-latched menu/movie/cinema composition and camera-cut history policy. Menus aren't a usable VR interface yet.
