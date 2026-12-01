@@ -707,11 +707,37 @@ private:
     void ServiceXr() {
         ngb::vr::service(retained_complete_ ? +[](void* p, const ngb::vr::FrameContext& frame, const ngb::vr::EyeTarget& target) {
             auto& recorder = *static_cast<Recorded*>(p);
-            recorder.inner_->RetainEye(&frame, &target);
-            recorder.ReplayRetained();
+            if (target.eye == ngb::vr::kHudEye) {
+                // Alpha comes from the same HUD draws over black and over white.
+                // The layer has no camera, so it never takes the identity path.
+                auto hud = frame;
+                hud.diagnosticIdentity = false;
+                recorder.inner_->RetainEye(&hud, &target);
+                for (int pass = 0; pass < 2; ++pass) {
+                    recorder.inner_->RetainHudPass(pass);
+                    recorder.ReplayRetained();
+                }
+                recorder.inner_->RetainHudPass(-1);
+            } else {
+                recorder.inner_->RetainEye(&frame, &target);
+                recorder.ReplayRetained();
+            }
             recorder.inner_->RetainEye(nullptr, nullptr);
             return true;
-        } : nullptr, this);
+        } : nullptr, this, retained_complete_ ? +[](void* p) {
+            ngb::vr::HudPlan plan;
+            auto& recorder = *static_cast<Recorded*>(p);
+            if (!recorder.retained_complete_) return plan;
+            const auto& frame = *recorder.retained_complete_->resources;
+            plan.show = frame.hud_draws || frame.crosshair;
+            plan.generation = frame.hud_generation;
+            plan.aspect = frame.hud_aspect;
+            plan.crosshair = frame.crosshair;
+            plan.aimRightTan = frame.aim_right_tan;
+            plan.aimDownTan = frame.aim_down_tan;
+            plan.crosshairTan = frame.crosshair_tan;
+            return plan;
+        } : nullptr);
     }
     void ServiceRetained() {
         if (!retained_complete_) return;

@@ -65,6 +65,16 @@ namespace ngb::vr
                             std::array<float, 16> &out) noexcept;
     bool visibleSphere(const NativeCamera &camera, const std::array<float,4>& sphere) noexcept;
 
+    // A quad facing back along a direction at a distance, kept upright: its
+    // orientation is the direction's yaw then pitch, never a roll.
+    bool uprightQuad(const std::array<float,3> &from, const std::array<float,3> &direction, float distanceMeters,
+                     Pose &out) noexcept;
+    // The HUD follows head yaw and pitch from the midpoint of the two eyes.
+    bool hudQuadPose(const LocatedViews &views, float distanceMeters, Pose &out) noexcept;
+    // The game's aim ray: the native camera's forward (the head origin) turned by
+    // the landing offset, given as tangents right and down of the centre.
+    bool aimQuadPose(const Pose &origin, float rightTan, float downTan, float distanceMeters, Pose &out) noexcept;
+
     class XrInterface
     {
     public:

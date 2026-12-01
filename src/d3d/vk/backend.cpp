@@ -764,6 +764,7 @@ public:
         extra_hidden_=false;
         if (frame && hide) if (FILE* f=std::fopen(hide,"r")) { extra_hidden_=true; std::fclose(f); }
     }
+    void RetainHudPass(int pass) override { hud_pass_ = pass; }
     bool RetainQueryActive() const override { return vis_on_; }
     uint32_t RetainQueryId() const override { return vis_on_ ? vis_test_ : 0; }
     void RetainExtra(const State&, uint32_t, uint32_t, const uint8_t*, const VrBounds&) override;
@@ -871,7 +872,19 @@ private:
     uint32_t eye_submission_serial_ = 0;
     std::vector<std::shared_ptr<char>> eye_pins_[2];
     void EyePresent(Target&);
-    void ClearEyeTargets();
+    Image TransferToSwapchain(Image& src, const ngb::vr::EyeTarget& target);
+    void ClearEyeTargets(float value);
+    // HUD layer (round 7): the classified 2D replayed over black, then white.
+    int hud_pass_ = -1;
+    bool xr_pair_open_ = false;
+    uint32_t eye_hud_ = 0, eye_world_screen_ = 0;
+    Image hud_black_, hud_out_;
+    std::vector<std::array<float,4>> hud_prev_boxes_;
+    uint32_t hud_generation_ = 0;
+    std::vector<uint32_t> hud_crosshair_px_;
+    bool hud_crosshair_dirty_ = false;
+    void HudPresent(Target&);
+    void ClassifyHud(Retained&);
     std::unordered_map<uint32_t, uint32_t> retained_query_expected_;
     RetainedHistory canonical_history_;
     RetainedSubmission other_submission_;
@@ -2797,6 +2810,9 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
     if (eye_frame_) {
         if (rt) eye_written_.insert(uint64_t(s.rt.data) << 1);
         if (ds) eye_written_.insert(uint64_t(s.zs.data) << 1 | 1);
+        // The HUD layer's passes keep their own black or white background:
+        // the game's frame-start clear would otherwise undo it.
+        if (hud_pass_ >= 0) color = hud_pass_ ? 0xFFFFFFFFu : 0xFF000000u;
     }
 #endif
     if (!rt && !ds) return;
