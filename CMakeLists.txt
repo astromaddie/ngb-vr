@@ -108,9 +108,12 @@ if(NGB_VR)
     target_compile_features(ngb_vr_bridge PUBLIC cxx_std_20)
     target_compile_options(ngb_vr_bridge PRIVATE ${NGB_OPT_LEVEL} -fno-strict-aliasing)
 
-    add_library(ngb_vr_host STATIC src/vr/openxr_host.cpp)
+    add_library(ngb_vr_host STATIC src/vr/openxr_host.cpp src/vr/openxr_input.cpp
+        src/vr/controller.cpp src/vr/recenter.cpp
+        src/vr/sfvr/src/sfvr_view.c src/vr/sfvr/src/sfvr_haptics.c)
     target_include_directories(ngb_vr_host PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" PRIVATE
-        "${NGB_FRAME_OPENXR_INCLUDE_DIR}" "${NGB_VULKAN_HEADERS}")
+        "${NGB_FRAME_OPENXR_INCLUDE_DIR}" "${NGB_VULKAN_HEADERS}"
+        "${XBOXRECOMP_DIR}/src" "${XBOXRECOMP_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src/vr/sfvr/include")
     target_compile_features(ngb_vr_host PUBLIC cxx_std_20)
     target_compile_options(ngb_vr_host PRIVATE ${NGB_OPT_LEVEL} -fno-strict-aliasing)
     target_link_libraries(ngb_vr_host PUBLIC ngb_vr_bridge ${CMAKE_DL_LIBS} Threads::Threads m)
@@ -166,6 +169,8 @@ endif()
 
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 if(NGB_VR)
+    target_compile_definitions(xbox_input PRIVATE NGB_VR)
+    target_include_directories(xbox_input PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_definitions(xbox_nv2a_vk PRIVATE NGB_VR)
     target_include_directories(xbox_nv2a_vk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 endif()

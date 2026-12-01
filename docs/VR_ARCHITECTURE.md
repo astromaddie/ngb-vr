@@ -276,6 +276,78 @@ To repeat the source checks, configure and run `tools/vr` as above. The two host
 
 The final source checks passed 2/2. With `NGB_VR=OFF`, all 205 compiler commands are byte-identical to `a9c5631`, and the complete flat Frame game builds. The comparison uses the same source/build paths and toolchain, swapping only the changed tracked source files in a private build copy. The flat title was not reinstalled.
 
+## Round 9: OpenXR Controller Input
+
+Updated 2026-12-02.
+
+I added one `xbox_pad` OpenXR action set in `src/vr/openxr_input.cpp`. It attaches once, before the session begins. The Frame profile has 14 boolean actions, two triggers, two sticks, two grips and two haptic outputs. Active profile changes print the resolved input paths. The runtime doesn't enumerate haptic outputs as input sources; its saved action binding JSON is the evidence for those two paths.
+
+| Frame Control | Xbox or VR Result |
+| --- | --- |
+| Right A / B / X / Y | A / B / X / Y |
+| Left D-Pad Up / Down / Left / Right | Xbox D-Pad |
+| Left Stick and Click | Xbox Left Stick and Click |
+| Right Stick and Click | Xbox Right Stick and Click |
+| Left / Right Trigger | Xbox Left / Right Trigger, 0..255 |
+| Left / Right Bumper | Black / White, Matching the Flat Port |
+| Right Menu | Start |
+| Left View Tap | Back; B When a Menu Owns Input |
+| Left View Held 1 s | Recentre Once, with No Back Pulse |
+| Menu + View | Start Only, Regardless of Release Order |
+| Left / Right Grip | Reserved, Included in the Neutral Gate |
+| Xbox Low / High Rumble Motors | Both Controller Haptic Outputs |
+
+### Ownership and Focus
+
+The XR thread syncs and samples actions once for each display token. `controller.cpp` turns that snapshot into the original Xbox pad and publishes it under a mutex. `xbox_InputGetStateRaw` reads that pad before remapping; the normal game read applies the existing bindings once. Both use the same packet number. The game and settings threads don't call OpenXR. Xbox port 0 stays connected while the XR session owns input, including when it is unfocused.
+
+When VR is enabled, the input runtime skips SDL controller initialization and hotplug polling. A physical SDL pad can't overwrite the XR snapshot. Losing focus clears the pad, View timing and queued rumble immediately. Focus gain needs a complete neutral sample: no buttons, triggers at most 0.1, and sticks/grips at most 0.2. Held controls can't reactivate until that gate passes. The normal pad read also clears a delayed remapper result while input is disarmed.
+
+View uses the shared `sfvr_view` timing. A short release gives the game a 90 ms Back pulse, or B when the host pause page, native menu or quick menu owns input. Holding View for one second queues one recentre and consumes the tap. Menu cancels the pending View gesture and blocks it until both controls are released. The final remapped state also removes Back whenever Start is set, so the game's Start+Back reset can't leak through a custom binding.
+
+Recentre composes a yaw and horizontal translation into a new LOCAL reference space. It maps the current head midpoint onto the renderer's original head anchor without changing height or the game's camera. The space changes at a display boundary; both eyes are located again with that same predicted time and submitted in the new space. A runtime reference-space-change event uses its stated change time. No retained draw or renderer camera code changed in this round.
+
+The shared `sfvr_haptics` queue takes the stronger Xbox motor magnitude for both hands, in 40 ms pulses. Startup strength defaults to 0.6; `NGB_VR_HAPTICS=0` disables it. Recentre uses the shared system pulse. Only the XR thread calls `xrApplyHapticFeedback`; focus loss stops both outputs. Diagnostic action injection suppresses physical haptics.
+
+`NGB_VR=OFF` compiles none of the new route. With the VR build's runtime `NGB_VR=0`, the existing SDL path remains available. The arcade hosts receive no-op hooks because they share the input objects but have no XR session. The complete flat AArch64 target built with 205 compile commands and no VR source. Preprocessed `ingame_menu.c` and `xinput_device.c` with VR off were byte-identical to `ececbb7` (1,307,667 and 1,117,384 bytes).
+
+### Controller Evidence and Reproduction
+
+The host input test has 101 assertions covering the map, axis signs, tap/hold timing, both chord release orders, focus rearming, the production raw/remapped pad reads, rumble queuing and recentre composition. The action test has 506 assertions against the production OpenXR sampler with an injected API table. It checks all 22 suggested paths, attach ordering, action types, inactive values, game pad delivery, haptic target/amplitude/duration, focus stops and the desk guard. Configure with SDL2 development headers and the OpenXR SDK include directory to include both input tests:
+
+```sh
+cmake -S tools/vr -B build/vr-host-checks \
+  -DNGB_FRAME_OPENXR_INCLUDE_DIR=/path/to/OpenXR-SDK/include
+cmake --build build/vr-host-checks
+ctest --test-dir build/vr-host-checks --output-on-failure
+```
+
+For the device routing check, book the idle Frame and install a private title with private state. Point `NGB_GAME_DIR` at the installed game for read-only input. Copy `tools/vr/controller-input.txt` into that private state, then put these overrides in its one-shot `diag.env`:
+
+```sh
+export NGB_VR_DESK=1
+export NGB_VR_INPUT_SCRIPT=/path/to/private-state/controller-input.txt
+export NGB_FRAME_SECONDS=32
+export NGB_AUDIO=0 SDL_AUDIODRIVER=dummy RECOMP_KEYBOARD=0
+```
+
+This diagnostic substitutes sampled action values after the real XR synchronization and physical-input guard. It goes through the production mapper, mailbox, Xbox API and normal remapper. It doesn't use `RECOMP_PAD_HOST` or SDL injection. Rows contain seconds, focus, hexadecimal button bits from `vr/controller.h`, two triggers and four stick axes. Injection requires the desk guard. Any focused physical control ends the run before scripted values are applied; follow the shared 20-minute retry rule if that happens. No diagnostic head pose is used.
+
+The 32-second launch of `NGBFrameVR9` accepted all 22 suggestions and logged the Frame profile for both hands. The runtime bound all 20 input actions and stored both haptic output paths. All 37 script rows reached the actual game pad. Half/full triggers became 128/255; stick inputs -1, 1, 0.5, -0.5 became -32767, 32767, 16384, -16384. Focus loss delivered neutral, a held focus-gain sample stayed neutral, and a fresh press worked after release. Menu+View delivered Start alone. The session ended after 2100 XR frames with zero predicted-time gaps. The API tests establish haptic calls; this run deliberately produced no physical haptic feedback.
+
+A separate 60-second run left the title idle until its attract demo supplied a world camera. View holds at 5..6.3 s and 45..46.3 s queued recentre. When the first native world frame established the head anchor, the XR host created the new LOCAL space and located both eyes again successfully. The session ended cleanly after 4094 frames. It recorded 26 prediction gaps around the transition into 3D; it isn't a steady performance sample. `device-recenter/logs/run.log` holds that evidence. To repeat it, use `NGB_FRAME_SECONDS=60` with five script rows at 0, 5, 6.3, 45 and 46.3 seconds: focus 1 throughout, button bits 800 only at 5 and 45, and all analog fields zero. Use live poses and the same desk guard.
+
+The evidence root is `D:/code/ngb-vr/.claude/scratch/vr9/`. `device-input/logs/run.log` contains the action and pad trace; `device-input/runtime-bindings.json` is Steam's saved binding file for test app 4117454775. `device-flat/logs/run.log` records a fresh private Steam launch entering the flat game without the desktop settings screen, reaching 60 fps. Steam had no connected Frame pair during that launch, so this does not establish physical flat-button delivery. The installed Steam client already routes Frame pairs through Steam Input, whose Gamepad template and virtual Xbox mapping cover the full pad. The installed flat title wasn't changed.
+
+Recheck the saved production trace with:
+
+```sh
+python3 tools/vr/check_input_log.py /path/to/device-input/logs/run.log \
+  --runtime-bindings /path/to/device-input/runtime-bindings.json
+```
+
+A pass requires all 37 samples, exact button/axis values, neutral focus loss, rearming, Menu priority and both haptic output bindings. `flag-off.txt` records the preprocessing comparison, and `flat-elf.json` records the flat ABI check. Both temporary Steam titles and their private state were removed; no installed game data or saves were modified.
+
 ## Later Rounds
 
 Round 5 needs wider guest visibility: the eye FOV can expose geometry that the original game camera culled. Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 needs a semantic HUD plane, including the health and mission text currently skipped. Round 8 needs frame-latched menu/movie/cinema composition and camera-cut history policy. Menus aren't a usable VR interface yet.

@@ -11,6 +11,9 @@
  */
 
 #include "xinput_xbox.h"
+#ifdef NGB_VR
+#include "vr/input.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -496,6 +499,9 @@ static void vpad_attach(void)
 /* The window's thread, after it pumped SDL's events (outside its locks). */
 void xbox_InputHotplugPoll(void)
 {
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) return;
+#endif
     vpad_poll();
     if (g_pad_lock && __atomic_exchange_n(&g_hotplug, 0, __ATOMIC_ACQ_REL))
         open_controllers();
@@ -564,6 +570,9 @@ static int SDLCALL pad_event_watch(void *unused, SDL_Event *ev)
 
 int xbox_InputKeyboardActive(void)
 {
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) return 0;
+#endif
     int v = __atomic_load_n(&g_kbm_active, __ATOMIC_ACQUIRE);
 #ifdef __ANDROID__
     return v > 0;   /* (no controller there is the touch controls, a pad: the keyboard once a key is pressed) */
@@ -583,6 +592,9 @@ void xbox_InputTouchUsed(void)
  * a DualSense, or an adapter that says so -- for its button prompts. */
 int xbox_InputPadPlayStation(void)
 {
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) return 0;
+#endif
     int id = __atomic_load_n(&g_pad_last, __ATOMIC_ACQUIRE);
     for (int s = 0; s < XBOX_MAX_CONTROLLERS; s++)
         if (g_pad_id[s] >= 0 && (id < 0 || g_pad_id[s] == id)) {
@@ -595,6 +607,9 @@ int xbox_InputPadPlayStation(void)
 /* The pad in use is a Nintendo one: a Switch Pro Controller, Joy-Cons, or an adapter that says so (#170). */
 int xbox_InputPadNintendo(void)
 {
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) return 0;
+#endif
     int id = __atomic_load_n(&g_pad_last, __ATOMIC_ACQUIRE);
     for (int s = 0; s < XBOX_MAX_CONTROLLERS; s++)
         if (g_pad_id[s] >= 0 && (id < 0 || g_pad_id[s] == id)) {
@@ -641,6 +656,12 @@ void xbox_InputInit(void)
     if (done)
         return;
     done = 1;
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) {
+        fprintf(stderr, "[xr-input] SDL controllers disabled; OpenXR owns port 0\n");
+        return;
+    }
+#endif
     g_pad_lock = SDL_CreateMutex();
     g_labels_set = __atomic_load_n(&g_labels, __ATOMIC_ACQUIRE);
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, g_labels_set ? "1" : "0");
@@ -756,6 +777,25 @@ static DWORD input_get_state(DWORD dwPort, XBOX_INPUT_STATE *pState, int raw)
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
         return ERROR_DEVICE_NOT_CONNECTED;
 
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) {
+        if (dwPort != 0) return ERROR_DEVICE_NOT_CONNECTED;
+        int active = ngb_vr_input_read(pState);
+        g_controller_connected[0] = TRUE;
+        if (!raw) {
+            xbox_pad_remap(pState, dwPort);
+            /* Custom bindings must not reintroduce the system reset chord. */
+            if (pState->Gamepad.wButtons & XBOX_GAMEPAD_START)
+                pState->Gamepad.wButtons &= ~XBOX_GAMEPAD_BACK;
+        }
+        /* Remappers can carry delayed pair presses across reads. Release their
+         * latches normally, but nothing may escape while XR is unfocused. */
+        if (!active) memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
+        ngb_vr_input_observe(pState, raw);
+        return ERROR_SUCCESS;
+    }
+#endif
+
     SDL_GameController *c = g_pad_lock ? g_pads[dwPort] : NULL;
     if (!c || !SDL_GameControllerGetAttached(c)) {
         g_controller_connected[dwPort] = FALSE;
@@ -853,6 +893,9 @@ static DWORD input_get_state(DWORD dwPort, XBOX_INPUT_STATE *pState, int raw)
 
 int xbox_InputControllerPresent(void)
 {
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) return 1;
+#endif
     for (int i = 0; i < XBOX_MAX_CONTROLLERS; i++)
         if (g_pads[i])
             return 1;
@@ -864,6 +907,13 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
         return ERROR_DEVICE_NOT_CONNECTED;
 
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) {
+        if (dwPort != 0) return ERROR_DEVICE_NOT_CONNECTED;
+        ngb_vr_input_rumble(pVibration);
+        return ERROR_SUCCESS;
+    }
+#endif
     if (!g_pad_lock)
         return ERROR_DEVICE_NOT_CONNECTED;
     SDL_LockMutex(g_pad_lock);
@@ -895,6 +945,9 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
 BOOL xbox_InputIsConnected(DWORD dwPort)
 {
     if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) return dwPort == 0;
+#endif
     return g_controller_connected[dwPort];
 }
 
@@ -903,6 +956,15 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     (void)dwFlags;
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
         return ERROR_DEVICE_NOT_CONNECTED;
+#ifdef NGB_VR
+    if (ngb_vr_input_owned()) {
+        if (dwPort != 0) return ERROR_DEVICE_NOT_CONNECTED;
+        memset(pCaps, 0, sizeof(*pCaps));
+        pCaps->Type = pCaps->SubType = 1;
+        pCaps->Vibration.wLeftMotorSpeed = pCaps->Vibration.wRightMotorSpeed = 65535;
+        return ERROR_SUCCESS;
+    }
+#endif
     if (!g_pads[dwPort])
         return ERROR_DEVICE_NOT_CONNECTED;
 

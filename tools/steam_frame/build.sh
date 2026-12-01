@@ -312,6 +312,7 @@ for license in "$src/LICENSE" "$src/xboxrecomp/LICENSE" "$src/src/d3d/NOTICE" "$
 done
 if (( vr )); then
     cp -- "$openxr_src/LICENSE" "$package/licenses/OpenXR.txt"
+    cp -- "$src/src/vr/sfvr/LICENSE" "$package/licenses/sfvr.txt"
 fi
 bash -n "$package/LAUNCH-STEAM-FRAME.sh"
 elf_args=("NinjaGaidenBlack=$package/NinjaGaidenBlack")
