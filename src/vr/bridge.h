@@ -101,8 +101,8 @@ namespace ngb::vr
         int64_t leadNs = 0;             // display time minus the monotonic clock at the wait, steadiest seen
         int64_t delayNs = 33'000'000;   // how far behind the display the game is sampled
         // Round 6: when each new frame first became available after its vblank,
-        // plus its spacing from the one before, over the last 180 frames.
-        std::array<int64_t, 180> needs{};
+        // plus its spacing from the one before, over the last 60 frames (a second).
+        std::array<int64_t, 60> needs{};
         std::size_t needCount = 0, needAt = 0;
         int64_t lastNewestNs = 0, periodNs = 0;
         bool started = false;

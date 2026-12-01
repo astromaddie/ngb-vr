@@ -461,6 +461,26 @@ The delay still isn't down to a game frame plus a few ms. It reached its floor o
 
 Quick Menu: `RetainPanelQuick` draws the Quick Menu's cards onto the panel's copy of the frame once that frame's quick state is in use, as the flat presenter does in `Present`. The panel now matches the flat frame, cards included, over the dimmed world (`r6-ab/review/xr-122493215365456-review.png`).
 
+### Matching Worker
+
+Updated 2026-12-02, same day. The renderer thread that runs the game's batches now does no more with interpolation on than off. For each canonical draw it only copies the state the matching reads (`VrNote`) and, for a CPU-moved mesh, its vertices, which exist only then. At seal it hands the frame's notes to a worker thread (`VrWorker`). The worker builds the draw keys, runs `Match()` and fills the frame's `VrPairData`, then marks it ready. The worker owns everything `Match()` reads and writes in the VR title; the flat interpolation that shares those members never runs there. A display frame only blends a pair whose data is ready; otherwise it shows the newer frame as drawn (`matching` in the log, 1.5% of world frames).
+
+The delay now follows the 95th percentile of the last 60 frames (a second) and comes down 0.6 ms a frame, so it's back within a second or two of a hitch. The game runs about 4% slow in the headset while it comes down.
+
+Same clean A/B in Chapter 1 as above:
+
+| Chapter 1 | On | Off |
+| --- | --- | --- |
+| Game fps per window | 59.5, 58.7, 57.0, 57.2 | 58.8, 58.1, 57.8 |
+| Game fps overall | 58.10 | 58.23 |
+| Eye fps, missed | 72.00, 0 | 72.00, 0 |
+| Renderer replay per display frame | 6.96 ms | 7.22 ms |
+| Moving frames repeating a step | 2.7% | 25.4% |
+
+The renderer thread's own share is now about 3 ms a second of noting and under 1 ms of sealing; the worker spends about 25 ms a second matching.
+
+The delay target isn't met. Its median was 55 ms (p25 28, p75 75, p10 26); it was at or under 30 ms 27% of the time and under 40 ms 39%. In steady play a frame's lateness is about 6 ms in the guest, 3 to 8 ms in the renderer and up to 10 ms waiting for a display frame, which needs a delay of about 25 ms. But 66 of 124 two-second windows had a renderer hitch over 20 ms, with interpolation on or off; the game itself dips to 43 to 48 fps in those windows either way. Each hitch raises the delay for a second or two. Keeping it near 25 ms through them would mean repeating frames at every hitch instead. The hitches are the next thing to find, not more estimator tuning.
+
 ## Round 7: HUD Layer
 
 Updated 2026-12-02.

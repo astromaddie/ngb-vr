@@ -166,16 +166,17 @@ namespace ngb::vr
         if (!needCount) return;
         // The 95th percentile, not the worst: a renderer hitch now and then
         // shows the newest frame twice rather than delaying every frame for it.
-        std::array<int64_t, 180> sorted;
+        std::array<int64_t, 60> sorted;
         std::copy(needs.begin(), needs.begin() + std::ptrdiff_t(needCount), sorted.begin());
         const std::size_t at = needCount * 95 / 100;
         std::nth_element(sorted.begin(), sorted.begin() + std::ptrdiff_t(at), sorted.begin() + std::ptrdiff_t(needCount));
         const int64_t need = sorted[at];
         const int64_t target = std::clamp(need + margin, least, most);
-        // At most 1 ms a frame up and 0.1 ms down (under 1% of the game's
-        // speed at 72 Hz), so the game's motion never jumps.
+        // At most 1 ms a frame up and 0.6 ms down, so the game's motion never
+        // jumps and the delay is back down within a second or two of a hitch
+        // (the game runs about 4% slow while it comes down).
         if (target > delayNs) delayNs = std::min(target, delayNs + 1'000'000);
-        else delayNs = std::max(target, delayNs - 100'000);
+        else delayNs = std::max(target, delayNs - 600'000);
     }
 
     PresentPick pickPresent(const int64_t *stamps, std::size_t count, int64_t sample) noexcept

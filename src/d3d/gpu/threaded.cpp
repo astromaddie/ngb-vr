@@ -209,6 +209,7 @@ public:
     ~Recorded() override {
         if (!thread_) {
 #ifdef NGB_VR
+            VrStopWorker();
             DropRetained(retained_building_);
             DropRetained(retained_complete_);
             for (auto& older : retained_older_) DropRetained(older);
@@ -650,6 +651,35 @@ private:
         const uint8_t* host = nullptr;   // the guest buffer's start, as the backend's copies name it
         std::vector<uint8_t> bytes;
     };
+    // Round 6: what the matching worker makes for a published frame.
+    struct VrPairData {
+        std::atomic<bool> ready{false};
+        uint32_t prev_frame = 0;          // the published frame it was paired with (0 none)
+        bool pair_ok = false;             // Match found it a continuation, no cut
+        std::vector<VrLerpDraw> draws;
+        std::vector<int32_t> match;
+        std::vector<uint8_t> snap, dyn;
+        std::unordered_map<uint32_t, VrVertices> vertices;
+    };
+    // What the renderer thread notes of a canonical draw: the state the
+    // worker's keys and matching read, no hashing or comparing here.
+    struct VrNote {
+        uint32_t prim, start, count, vs_handle, vb, stride, index_buffer, base_vertex, vblend, tfactor;
+        uint32_t rt_format, rt_data, zs_data;
+        std::array<uint32_t, 4> textures;
+        std::shared_ptr<VertexShader> vs;
+        std::shared_ptr<PixelShader> ps;
+        std::array<std::array<float, 16>, 6> m;
+        std::array<std::array<float, 16>, 4> tm;
+        bool copied;
+    };
+    struct VrJob {
+        bool forget = false;              // a dropped, frozen or switched-off frame breaks the chain
+        uint32_t frame = 0;
+        std::vector<VrNote> notes;
+        std::unordered_map<uint32_t, VrVertices> vertices;
+        std::shared_ptr<VrPairData> pair;
+    };
     struct RetainedTape {
         std::vector<Batch*> batches;
         State state;
@@ -659,12 +689,8 @@ private:
         uint32_t frame = 0;
         int64_t stamp_ns = 0;             // the vblank it was made in
         int64_t record_ns = 0, seal_ns = 0, seen_ns = 0;   // recorded, sealed, first offered to a display frame
-        uint32_t prev_frame = 0;          // the published frame it was paired with (0 none)
-        bool pair_ok = false;             // Match found it a continuation, no cut
-        std::vector<VrLerpDraw> draws;
-        std::vector<int32_t> match;
-        std::vector<uint8_t> snap, dyn;
-        std::unordered_map<uint32_t, VrVertices> vertices;
+        // Filled by the matching worker; read only once ready.
+        std::shared_ptr<struct VrPairData> pair;
     };
     void DropRetained(std::unique_ptr<RetainedTape>& tape) {
         if (!tape) return;
@@ -685,9 +711,8 @@ private:
             }
         }
         if (vr_active_) {   // (the frame's draws are noted from here)
-            cur_draws_.clear();
-            cur_vb_.clear();
-            frame_targets_.clear();
+            vr_notes_.clear();
+            vr_note_vb_.clear();
         }
         retained_building_ = std::make_unique<RetainedTape>();
         auto& tape = *retained_building_;
@@ -777,27 +802,78 @@ private:
     // replay needs. A dropped or frozen frame between them breaks the pair.
     void VrForgetPair() {
         if (!vr_active_) return;
-        prev_draws_.clear();
-        prev_vb_.clear();
-        cur_draws_.clear();
-        cur_vb_.clear();
-        frame_targets_.clear();
-        vr_prev_frame_ = 0;
+        vr_notes_.clear();
+        vr_note_vb_.clear();
+        VrJob job;
+        job.forget = true;
+        VrPush(std::move(job));
     }
+    // The renderer thread only hands the frame's notes over; the worker pairs
+    // them (VrWork) while the renderer goes on with the game's batches.
     void VrSealPair(RetainedTape& tape) {
         const int64_t started = VrNowNs();
-        const bool paired = vr_prev_frame_ != 0 && !prev_draws_.empty() && !cur_draws_.empty();
-        tape.pair_ok = paired && Match();
-        tape.prev_frame = paired ? vr_prev_frame_ : 0;
-        if (paired) {
-            tape.match = match_;
-            tape.snap = snap_;
-            tape.dyn = dyn_;
+        VrJob job;
+        job.frame = tape.frame;
+        job.notes = std::move(vr_notes_);
+        for (auto& [vb, copy] : vr_note_vb_)
+            job.vertices[vb] = VrVertices{copy.lo, copy.hi, copy.stride, copy.host, std::move(copy.bytes)};
+        job.pair = tape.pair = std::make_shared<VrPairData>();
+        vr_notes_.clear();
+        vr_note_vb_.clear();
+        vr_notes_.reserve(job.notes.size());
+        VrPush(std::move(job));
+        vr_seal_ns_ += uint64_t(VrNowNs() - started);
+    }
+    void VrPush(VrJob&& job) {
+        {
+            std::lock_guard lock(vr_work_m_);
+            if (!vr_worker_.joinable()) vr_worker_ = std::thread([this] { VrWorker(); });
+            vr_jobs_.push_back(std::move(job));
         }
-        tape.draws.resize(cur_draws_.size());
+        vr_work_cv_.notify_one();
+    }
+    void VrWorker() {
+        for (;;) {
+            VrJob job;
+            {
+                std::unique_lock lock(vr_work_m_);
+                vr_work_cv_.wait(lock, [&] { return vr_work_stop_ || !vr_jobs_.empty(); });
+                if (vr_jobs_.empty()) return;
+                job = std::move(vr_jobs_.front());
+                vr_jobs_.pop_front();
+            }
+            const int64_t started = VrNowNs();
+            VrWork(job);
+            vr_worker_ns_.fetch_add(uint64_t(VrNowNs() - started), std::memory_order_relaxed);
+        }
+    }
+    // Worker only: everything Match() reads and writes (prev_draws_, cur_draws_,
+    // cur_vb_, match_, snap_, dyn_ and the rest) belongs to this thread in the
+    // VR title; the flat interpolation that shares them is never on there.
+    void VrWork(VrJob& job) {
+        if (job.forget) {
+            prev_draws_.clear();
+            prev_vb_.clear();
+            vr_prev_frame_ = 0;
+            return;
+        }
+        auto& pair = *job.pair;
+        cur_draws_.clear();
+        frame_targets_.clear();
+        cur_vb_.clear();
+        for (const auto& note : job.notes) VrNoteDraw(note);
+        const bool paired = vr_prev_frame_ != 0 && !prev_draws_.empty() && !cur_draws_.empty();
+        pair.pair_ok = paired && Match();
+        pair.prev_frame = paired ? vr_prev_frame_ : 0;
+        if (paired) {
+            pair.match = match_;
+            pair.snap = snap_;
+            pair.dyn = dyn_;
+        }
+        pair.draws.resize(cur_draws_.size());
         for (size_t i = 0; i < cur_draws_.size(); ++i) {
             const auto& d = cur_draws_[i];
-            auto& o = tape.draws[i];
+            auto& o = pair.draws[i];
             for (size_t k = 0; k < 4; ++k) o.w[k] = d.m[2 + k];
             o.tm = d.tm;
             o.tfactor = d.tfactor;
@@ -807,19 +883,83 @@ private:
             const uint32_t v = d.vblend;
             o.worlds = uint8_t(v >= 1 && v <= 6 ? (v & 1 ? (v + 3) / 2 : v / 2 + 1) : 1);
         }
-        // The frame takes its CPU-moved meshes' bytes; nothing compares them
-        // again (Match's still-frame test then sees no copies and blends a
-        // still pair, which draws the same picture).
-        for (auto& [vb, copy] : cur_vb_)
-            tape.vertices[vb] = VrVertices{copy.lo, copy.hi, copy.stride, copy.host, std::move(copy.bytes)};
+        // The frame keeps its CPU-moved meshes' bytes; Match never compares
+        // them (its still-frame test then sees no copies and blends a still
+        // pair, which draws the same picture).
+        pair.vertices = std::move(job.vertices);
         prev_draws_.swap(cur_draws_);
         prev_vb_.clear();
         cur_draws_.clear();
         cur_vb_.clear();
-        frame_targets_.clear();
-        vr_prev_frame_ = tape.frame;
-        ++(tape.pair_ok ? vr_sealed_paired_ : vr_sealed_unpaired_);
-        vr_seal_ns_ += VrNowNs() - started;
+        vr_prev_frame_ = job.frame;
+        pair.ready.store(true, std::memory_order_release);
+    }
+    // The renderer thread's note of a canonical draw (VrNote), and what the
+    // worker makes of it: NoteDraw's keys from a scratch state.
+    void VrNoteCanonical(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* idx) {
+        VrNote& n = vr_notes_.emplace_back();
+        n.prim = prim; n.start = start; n.count = count;
+        n.vs_handle = state_.vs_handle;
+        n.vb = state_.streams[0].vb;
+        n.stride = state_.streams[0].stride;
+        n.index_buffer = state_.index_buffer;
+        n.base_vertex = state_.base_vertex;
+        n.vblend = state_.rs[kRsVertexBlend];
+        n.tfactor = state_.rs[kRsTextureFactor];
+        n.rt_format = state_.rt.format;
+        n.rt_data = state_.rt.data;
+        n.zs_data = state_.zs.data;
+        n.textures = state_.textures;
+        n.vs = state_.vs;
+        n.ps = state_.ps;
+        for (int i = 0; i < 6; i++) n.m[size_t(i)] = state_.transforms[kLerpMatrices[i]];
+        for (size_t t = 0; t < 4; t++) n.tm[t] = state_.transforms[16 + t];
+        // (the vertices only exist now: a CPU-moved mesh's are copied here)
+        n.copied = false;
+        if (!(n.vs_handle & 1)) n.copied = KeepVerticesInto(vr_note_vb_, start, count, idx);
+    }
+    void VrNoteDraw(const VrNote& n) {
+        State& s = vr_scratch_;
+        s.vs_handle = n.vs_handle;
+        s.streams[0].vb = n.vb;
+        s.streams[0].stride = n.stride;
+        s.index_buffer = n.index_buffer;
+        s.base_vertex = n.base_vertex;
+        s.rt.format = n.rt_format;
+        s.textures = n.textures;
+        s.vs = n.vs;
+        s.ps = n.ps;
+        InterpDraw& d = cur_draws_.emplace_back();
+        d.vhash = 0;
+        const uint64_t target = uint64_t(n.rt_data) << 32 | n.zs_data;
+        size_t slot = 0;
+        while (slot < frame_targets_.size() && frame_targets_[slot] != target) slot++;
+        if (slot == frame_targets_.size()) frame_targets_.push_back(target);
+        d.slot = uint16_t(slot);
+        d.vblend = uint8_t(n.vblend);
+        d.vs = (n.vs_handle & 1) != 0;
+        if (d.vs) {
+            // never lerped, so never paired: keys of its own
+            static uint64_t unique = 0;
+            d.key = d.key2 = d.key3 = d.key4 = d.key5 = d.key6 = 0x5653000000000000ull | ++unique;
+        } else {
+            const ShaderHash sh = HashShaders(s);
+            d.key2 = (DrawKey(s, n.prim, n.start, n.count, sh.both, false) ^ (slot + 1)) * 0x100000001b3ull;
+            d.key3 = DrawKey(s, n.prim, n.start, n.count, sh.both);
+            d.key4 = (LookKey(s, n.prim, sh.both) ^ (slot + 1)) * 0x100000001b3ull;
+            d.key5 = (DrawKey(s, n.prim, n.start, n.count, sh.both, true, false) ^ (slot + 1)) * 0x100000001b3ull;
+            d.key6 = (DrawKey(s, n.prim, n.start, n.count, sh.both, false, false) ^ (slot + 1)) * 0x100000001b3ull;
+            d.key = (d.key3 ^ (slot + 1)) * 0x100000001b3ull;
+        }
+        d.vb = n.vb;
+        d.tex0 = n.textures[0];
+        d.fvf = n.vs_handle;
+        d.copied = n.copied;
+        d.reads = nullptr;
+        d.divides = false;
+        d.m = n.m;
+        d.tm = n.tm;
+        d.tfactor = n.tfactor;
     }
 
     // Round 6. Once per display frame, before its targets: which retained
@@ -881,10 +1021,13 @@ private:
             const auto& rx = *x.resources;
             // Never across a cut, a scene change, a broken tape or a freeze: the
             // newer frame as drawn, still with fresh head poses.
-            if (y.prev_frame != x.frame) why = "unpaired", ++vr_counts_[4];
+            const bool ready = y.pair && x.pair && y.pair->ready.load(std::memory_order_acquire) &&
+                               x.pair->ready.load(std::memory_order_acquire);
+            if (!ready) why = "matching", ++vr_counts_[3];
+            else if (y.pair->prev_frame != x.frame) why = "unpaired", ++vr_counts_[4];
             else if (ry.cut || !ry.world || !rx.world || ry.present_as != rx.present_as ||
                      ry.present_as == kPresentCinema) why = "cut-or-scene", ++vr_counts_[5];
-            else if (!y.pair_ok) why = "unmatched", ++vr_counts_[6];
+            else if (!y.pair->pair_ok) why = "unmatched", ++vr_counts_[6];
             else {
                 why = "blend";
                 ++vr_counts_[7];
@@ -938,6 +1081,7 @@ private:
             auto ms = [](uint64_t ns) { return ns / 1e6; };
             std::fprintf(stderr, "[xr-interp] thread_ms note=%.2f seal=%.2f replay=%.2f pick=%.2f over 2 s\n",
                          ms(vr_note_ns_), ms(vr_seal_ns_), ms(vr_replay_ns_), ms(vr_pick_ns_));
+            std::fprintf(stderr, "[xr-interp] worker_ms noting_and_matching=%.2f over 2 s%c", ms(vr_worker_ns_.exchange(0)), 10);
             vr_note_ns_ = vr_seal_ns_ = vr_replay_ns_ = vr_pick_ns_ = 0;
             if (!vr_late_.empty()) {
                 for (int k = 0; k < 3; ++k) {
@@ -971,8 +1115,8 @@ private:
     };
     void VrReplayDraw(const Cmd& c, const uint8_t* data) {
         const size_t i = vr_draw_at_++;
-        const RetainedTape& y = *vr_shown_;
-        const RetainedTape& x = *vr_from_;
+        const VrPairData& y = *vr_shown_->pair;
+        const VrPairData& x = *vr_from_->pair;
         const int32_t j = i < y.match.size() ? y.match[i] : -1;
         if (j < 0 || size_t(j) >= x.draws.size() || i >= y.draws.size() || (i < y.snap.size() && y.snap[i]) || y.draws[i].vs) {
             inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
@@ -1055,9 +1199,9 @@ private:
         if (made == key) return out.host ? &out : nullptr;
         made = key;
         out.host = nullptr;
-        auto c = vr_shown_->vertices.find(now.vb);
-        auto p = vr_from_->vertices.find(was.vb);
-        if (c == vr_shown_->vertices.end() || p == vr_from_->vertices.end() || c->second.stride != p->second.stride ||
+        auto c = vr_shown_->pair->vertices.find(now.vb);
+        auto p = vr_from_->pair->vertices.find(was.vb);
+        if (c == vr_shown_->pair->vertices.end() || p == vr_from_->pair->vertices.end() || c->second.stride != p->second.stride ||
             !c->second.host) return nullptr;
         const VrVertices& cc = c->second;
         const VrVertices& pc = p->second;
@@ -1180,6 +1324,24 @@ private:
     std::unordered_map<uint32_t, VrVertices> vr_lerped_;
     std::unordered_map<uint32_t, uint64_t> vr_lerped_made_;
     std::vector<VrLerped> vr_lerps_;
+    // The matching worker and what the renderer thread hands it.
+    std::vector<VrNote> vr_notes_;
+    State vr_scratch_;
+    std::mutex vr_work_m_;
+    std::condition_variable vr_work_cv_;
+    std::deque<VrJob> vr_jobs_;
+    bool vr_work_stop_ = false;
+    std::thread vr_worker_;
+    std::atomic<uint64_t> vr_worker_ns_{0};
+    void VrStopWorker() {
+        {
+            std::lock_guard lock(vr_work_m_);
+            vr_work_stop_ = true;
+            vr_jobs_.clear();
+        }
+        vr_work_cv_.notify_all();
+        if (vr_worker_.joinable()) vr_worker_.join();
+    }
     uint64_t vr_pick_serial_ = 0;   // one per display frame's pick: what the shared lerps were made for
     uint64_t VrLerpKey() const { return vr_pick_serial_ << 1; }
     bool vr_active_ = vr_interp_;
@@ -1260,6 +1422,7 @@ private:
 #ifdef NGB_VR
         ngb::vr::stopOnRenderer();
         ngb::vr::setWake(nullptr, nullptr);
+        VrStopWorker();
         if (retain_) {
             DropRetained(retained_building_);
             DropRetained(retained_complete_);
@@ -1727,7 +1890,14 @@ private:
         const uint8_t* host = nullptr;         // the buffer's start in guest memory (round 6)
 #endif
     };
+#ifdef NGB_VR
     bool KeepVertices(uint32_t start, uint32_t count, const uint8_t* idx) {
+        return KeepVerticesInto(cur_vb_, start, count, idx);
+    }
+    bool KeepVerticesInto(std::unordered_map<uint32_t, VbCopy>& cur_vb_, uint32_t start, uint32_t count, const uint8_t* idx) {
+#else
+    bool KeepVertices(uint32_t start, uint32_t count, const uint8_t* idx) {
+#endif
         const auto& st = state_.streams[0];
         if ((state_.vs_handle & 1) || !st.vb || (st.vb & 0x80000000u) || st.stride < 12 || st.stride > 96) return false;
         {   // (not a DrawVerticesUP's vertices: every one of those comes through one header, its data with the call)
@@ -2726,7 +2896,7 @@ private:
                 }
                 if (vr_active_ && !retained_replaying_) {
                     const int64_t at = VrNowNs();
-                    NoteDraw(c.a, c.b, c.c, c.d ? data : nullptr);
+                    VrNoteCanonical(c.a, c.b, c.c, c.d ? data : nullptr);
                     vr_note_ns_ += uint64_t(VrNowNs() - at);
                 }
 #endif
@@ -2809,6 +2979,9 @@ private:
     std::vector<uint8_t> snap_;    // its world jumped: not lerped
     std::vector<uint8_t> dyn_;     // a CPU-moved mesh's draw, paired by key2: its vertices lerped
     std::unordered_map<uint32_t, VbCopy> cur_vb_, prev_vb_;          // by vertex buffer: this frame's vertices, the last's
+#ifdef NGB_VR
+    std::unordered_map<uint32_t, VbCopy> vr_note_vb_;   // round 6: the renderer thread's copies for the next job
+#endif
     std::unordered_map<uint32_t, std::vector<uint8_t>> lerped_vb_;   // by this frame's buffer: the replay's vertices
     std::vector<uint64_t> frame_targets_;   // this frame's colour and depth targets drawn into, in order of first use
     size_t prev_targets_ = 0;               // how many the last frame had
