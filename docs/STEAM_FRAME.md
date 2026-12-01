@@ -1,0 +1,78 @@
+# Ninja Gaiden Black on the Steam Frame
+
+2026-12-01
+
+This is the native Linux AArch64 build for the Steam Frame. It's the same game and the same Vulkan renderer as the other builds, cross-compiled from WSL with Zig against Valve's Steam Runtime ARM64 sysroot, and it runs flat as a Steam shortcut called `NGBFrame` under Steam Linux Runtime 4. The package has no game files in it. The launcher installs your retail USA disc image (title `5443000D`) on the Frame the first time it runs.
+
+## What's in it
+
+The Frame build sits behind `NGB_STEAM_FRAME`, which `tools/steam_frame/linux-arm64-frame.cmake` turns on. The x86-64 Linux, Windows, macOS and Android builds don't see any of it.
+
+Most of the runtime already ran on Linux arm64, because Android is Linux arm64 too: the fault handler reads the arm64 signal frame, device registers are decoded from arm64 loads and stores, fibers switch with arm64 code and the guest's registers live in ordinary thread-locals off Android. So the Frame mostly needed build work:
+
+- glslang 16 with HLSL, built static by `build.sh` the way the Android build does it. The sysroot's glslang is 12.0, which doesn't have `glslang_shader_set_entry_point`, and the runtime on the Frame doesn't ship it anyway.
+- The GPU model uses xboxrecomp's small GLib stand-in (`shim/glib-lite`, as on Android). The sysroot's GLib is 2.66 and the renderer calls 2.68's `g_memdup2`. It also means one less library to find on the Frame.
+- `-fsigned-char -ffp-contract=off`, so chars and float rounding match the x86 builds. clang fuses `a*b+c` into FMA on arm64 by default and the Xbox never did.
+- The NV2A device check lets the Direct3D renderer start without the draw features it doesn't use, on Linux arm64 as it already did on Android and macOS. That's for Turnip on the Frame's Adreno.
+- No build-tree runpath in the binary, and `validate_elf.py` now fails one that points outside the package.
+
+One thing that bit me that isn't Frame-specific: `xboxrecomp/src/nv2a_vk/shim/hw/xbox/nv2a` is a git symlink. A Windows checkout writes it as a one-line text file, and a WSL build from that tree can't find `hw/xbox/nv2a/nv2a_regs.h`. CMake now puts the link in the build tree when the checkout's isn't a real directory. A normal Linux checkout skips that.
+
+## Building without the disc
+
+The lifted game code in `src/recomp/gen` comes from the disc, so until there's a disc nothing can run. What can be checked is everything else, and that's what `--compile-only` does. It writes a stand-in for the generated code into the build tree (`tools/steam_frame/make_compile_stubs.py`): a `recomp_funcs.h` shaped like the one `tools/recomp` writes, and weak empty bodies for the `sub_XXXXXXXX` names the hand-written code uses. Then it compiles every hand-written unit, links `NinjaGaidenBlack-frame-compile-stub` and stops. That binary can't run the game and never goes in a package.
+
+From WSL:
+
+```sh
+cd /mnt/d/code/ngb-vr
+NGB_FRAME_ZIG=/path/to/zig-0.16/zig tools/steam_frame/build.sh --compile-only
+```
+
+It needs Zig 0.16, CMake, Ninja, Python 3 and `llvm-readelf`. It downloads and checks the pinned sniper ARM64 sysroot and glslang 16.0.0, and builds under `~/build/ngb-frame`, not in the repo. Eight jobs by default, twelve with 16 GiB free; `NGB_FRAME_JOBS` overrides it.
+
+On 2026-12-01 that compiled 163 hand-written and third-party units for arm64 (161 files; two of the arcade host's files compile once for Trilogy and once for Tomoe) and linked the stub. `validate_elf.py` on it:
+
+```text
+stub: AArch64, interp /lib/ld-linux-aarch64.so.1, GLIBC 2.30, GLIBCXX None, NEEDED libSDL2-2.0.so.0 libm.so.6 libc.so.6 libpthread.so.0 libdl.so.2: ok
+```
+
+Files it doesn't build: the Android-only ones (`android_*.c`, `touch_pad.c`), the Qt setup window (`src/setup`: no Qt in the sysroot, and nobody picks a disc in a window on the Frame), xboxrecomp's old OpenGL Direct3D backend (the Vulkan renderer replaces it, as on x86-64 Linux) and `win32_host.c`.
+
+## When the disc arrives
+
+`tools/pipeline.sh` is plain Python that writes portable C. Nothing in it looks at the host CPU, and its output already builds for macOS and Android arm64, so running it in WSL on x86-64 is fine for the Frame.
+
+```sh
+cd /mnt/d/code/ngb-vr
+tools/pipeline.sh /path/to/NinjaGaidenBlack.iso
+NGB_FRAME_ZIG=/path/to/zig-0.16/zig tools/steam_frame/build.sh
+```
+
+The first one unpacks the disc into `game_files/` and writes `src/recomp/gen/`, both ignored by git. The second builds `NinjaGaidenBlack` for arm64, checks it with `validate_elf.py` and writes a package to `~/build/ngb-frame/package/NGBFrame-<build-id>`: the executable, the launcher, licenses and `BUILD-METADATA.json`. No disc, no game files, no generated C.
+
+## Installing and running
+
+Follow the Frame booking rules in the steam-frame-porting playbook (`references/sharing-frame.md`). `frame.sh` books the Frame, refuses if another title is running, copies the package to `/home/steamos/devkit-game/NGBFrame` and makes the shortcut if it isn't there yet:
+
+```sh
+export FRAME_SESSION=ngb-frame
+export FRAME_PURPOSE="<your session name>: NGB Frame install"
+tools/steam_frame/frame.sh install ~/build/ngb-frame/package/NGBFrame-<build-id>
+```
+
+On the Frame, put the ISO somewhere Steam Linux Runtime 4 can read and write its absolute path as the only line of `~/.local/share/NGBFrame/disc-path.txt`. The launcher also takes `NGB_FRAME_DISC` or `~/Downloads/NinjaGaidenBlack.iso`. It hands the path to the game, which installs it to `~/.local/share/NGBFrame/game` on the first start without a file picker. Saves, settings, shaders and logs live in `~/.local/share/NGBFrame` too, so a new package doesn't touch them.
+
+```sh
+tools/steam_frame/frame.sh claim 15
+tools/steam_frame/frame.sh start
+tools/steam_frame/frame.sh stop      # only our own NinjaGaidenBlack
+tools/steam_frame/frame.sh release
+```
+
+## What's left
+
+- Run the pipeline on the disc and build the real game binary.
+- Check the renderer's Vulkan device on the Frame's Turnip: the extensions and features `xboxrecomp/src/nv2a_vk/xemu/pgraph/vk/instance.c` and `src/d3d/vk/backend.cpp` ask for.
+- The page size. The runtime asks the system for it (`sysconf`), and Android 15 devices and the Mac already run it on 16 KiB pages, but nothing has run on the Frame's kernel yet.
+- Controller bindings for the Frame's controllers, then VR.
