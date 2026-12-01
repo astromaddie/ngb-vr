@@ -397,24 +397,46 @@ Search all generated files for `BCD2F0`, `BCD2F4`, `BCD2F8`, `BCD2FC` and calls
 to `001CB730`, `00311AF0`, `00311D10`, rather than limiting the search to the
 camera builder. Keep the generated source outside Git.
 
-## Round 6: Presentation Gate
+## Round 6: Predicted-Time Presentation
 
-Updated 2026-12-02. Round 6 remains pending until round 5 passes and is committed.
-Fresh tracked eyes still replay the newest completed 60 Hz game frame.
+Updated 2026-12-02.
 
-The interpolation adapter needs producer timestamps separate from renderer
-publication time, a conversion from XR predicted time to the same monotonic
-clock, and one retained pair and fraction latched for both eyes. Cuts, broken
-tapes and freeze transitions need a coherent snapshot fallback. Guest vblank,
-audio and input clocks stay unchanged.
+The world used to move in 60 Hz steps shown 6 of every 5 refreshes: each display frame redrew the newest retained game frame, so one refresh in six repeated a frame. Now each display frame shows the game a short delay behind its predicted display time, part of the way between two retained frames. The guest isn't paced or changed. The vblank clock, audio and input are the flat game's.
 
-The flat interpolation path can't be enabled unchanged for retained eyes.
-`ReplayDraw` blends programmable position constants, while eye correction uses
-the retained draw's exact native VP inverse. The sampled destination camera
-must stay separate from that source camera. Retained input-assembler buffers
-also bypass the flat path's guest-header redirects, so CPU mesh interpolation
-needs to operate on compatible owned buffers. No display-cadence improvement
-is claimed here.
+### How It Works
+
+Every `Present` the title records carries `nv2a_vblank_us`, the monotonic time of the vblank its frame was made in, and the retained frame keeps it. The renderer keeps the newest frame and the four before it. Once per display frame, in the scene query before any target is drawn, `PresentClock` (`src/vr/bridge.cpp`) turns the predicted display time into a game time. XR time here isn't the monotonic clock (it sits about 3.9 s off), so the offset is learned from the monotonic time the wait returned, keeping the earliest return. The delay follows how late new frames actually become available: the worst of the last 180 frames, plus their spacing, less a display period, plus 3 ms. It rises at most 1 ms a frame and falls 0.1 ms a frame, and a frame more than 60 ms late counts as a stall and never raises it. `pickPresent` then picks the two frames either side of that game time and one fraction, for both eyes, the HUD and the scene latch. It never extrapolates: past the newest frame it shows the newest, before the oldest the oldest.
+
+The pair is matched with the flat interpolation's own `Match()`, run at seal against the frame published before. The eyes are built from the main camera part of the way between the two frames' cameras (`LerpMatrix`, the place along the line and the turn along the arc). Each draw keeps its own camera as the source of its correction, so a programmable draw maps through its own exact VP inverse into the shown camera (`RetainShowCamera`). Fixed-function draws lerp their worlds, texture scrolls and texture factor. CPU-moved meshes (Ryu's cloth) lerp positions and normals from the two frames' own copies, handed to the backend for that draw (`RetainVertices`); Chapter 1 lerped 234,646 such draws with none missed. Vertex shader draws stay as drawn, since their constants carry their own camera.
+
+The newer frame is shown as drawn, still with fresh head poses, when the pair crosses a cut (round 8's mark), a scene change, the cinema, a dropped or frozen tape, or when `Match()` rejects it. HUD, panel and cinema are still drawn once per game frame from the shown frame.
+
+`NGB_VR_INTERP=0` turns it off. `NGB_VR_INTERP_OFF_FILE` switches it off while the file exists, for A/B runs in one session. `NGB_VR_CADENCE_LOG` writes the shown frame, pair, fraction, delay and camera place and forward for every display frame. `NGB_VR_INTERP_FRACTION_FILE` forces the newest pair to a fixed fraction (test only).
+
+### Cadence
+
+Chapter 1, one run, the shown camera's step from one display frame to the next while Ryu walks and the camera turns. A step under a tenth of the local mean counts as a repeat. `cadence.py` in the scratch run directory repeats this.
+
+| Chapter 1, 72 Hz | Interpolation off | On |
+| --- | --- | --- |
+| Moving, repeated frames | 29.9% of 588 | 3.7% of 1548 |
+| Moving, step spread (median CV) | 0.707 | 0.297 |
+| Turning, repeated frames | 18.9% of 456 | 5.7% of 1380 |
+| Turning, step spread (median CV) | 0.450 | 0.306 |
+
+Off, a sample window reads 1.71, 1.53, 0, 1.37, ... 0, ...: a dropped step every five or six refreshes. On, 81% of world display frames blended two frames, 10% found no newer frame yet and 8.5% fell before the oldest kept one. Those are what's left of the repeats. The delay ran 20 to 98 ms, median 44 ms, so game motion trails the display by about that while head tracking stays fresh. The renderer's frame arrival jitters by more than a game frame here, which is why the delay is that long.
+
+A capture blended at fraction 0.39 (`r6-chapter/blend-0.39-eyes.png`) shows Ryu, his cloth and the cliff whole in both eyes, nothing doubled or torn. Ten live captures landed on blended frames. Captures at the cutscene and pause transitions all showed the newer frame as drawn (`from=0` in `[xr-interp] capture`), and the log shows no blend across any scene change.
+
+### Cost and Parity
+
+GPU for both eyes and the HUD averaged 6.77 ms in Chapter 1 play, against round 8's 7.1 to 7.4 ms; nothing new runs on the GPU. Eye fps in play averaged 68.9 with 256 missed over the stretch, against round 8's steady 72; that window included captures, a freeze and a pause.
+
+Game time isn't clean yet. In the same run the game averaged 57.5 fps with interpolation off and 53.5 fps with it on in the comparable walking windows, and run 2 showed the same direction. Matching, vertex copies and per-draw lerps run on the renderer thread, which also executes the game's batches, so that time can hold the guest's GPU progress up. The guest's clock and code aren't changed; it's renderer-thread contention. Round 8's capture run had 53.5 fps in the same stretch, so captures cost too, and I haven't separated the two. The dojo comparison run didn't reach the fight (its menu path stopped on a panel), so there's no combat cadence or flat-vs-VR frame count yet. Audio played to SDL's dummy device into a WAV with no problems logged; I didn't compare it to a flat run.
+
+### Menus
+
+Start in Chapter 1 play opens the game's own pause menu, a full opaque screen, so it goes on the panel with black around it, as the flat frame shows (`r6-chapter-run1/review/xr-119403312088934-review.png`). With `quick_menu_scale = 100` in the test title's settings, D-pad Up opens the Quick Menu over the world: the panel shows the game's blurred picture over the dimmed stereo world (`r6-chapter-run2/review/xr-120016284958626-review.png`). The Quick Menu's own cards are missing from the panel. The flat presenter draws them after the frame (`QuickMenu` in `Present`), and the panel copies the frame at seal, before that. That's a real defect, not fixed here. The save statue and the shop aren't reached by these scripts.
 
 ## Round 7: HUD Layer
 
@@ -621,6 +643,6 @@ A pass requires all 37 samples, exact button/axis values, neutral focus loss, re
 
 ## Later Rounds
 
-Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; pause and the Quick Menu still need a device capture.
+Round 6 interpolates the world between retained frames at predicted display time; its renderer-thread cost and the Quick Menu cards on the panel are open. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; round 6 captured pause and the Quick Menu.
 
 The game camera's angles and height are unchanged. World scale is still a startup override; a live setting remains later work. The reached waterfall and dojo effects are covered, but I haven't established coverage of other water and haze areas from this inventory alone.
