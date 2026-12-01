@@ -276,6 +276,94 @@ To repeat the source checks, configure and run `tools/vr` as above. The two host
 
 The final source checks passed 2/2. With `NGB_VR=OFF`, all 205 compiler commands are byte-identical to `a9c5631`, and the complete flat Frame game builds. The comparison uses the same source/build paths and toolchain, swapping only the changed tracked source files in a private build copy. The flat title was not reinstalled.
 
+## Round 5: Visibility Investigation and Guest Boundary
+
+Updated 2026-12-02. Round 5 is blocked on guest render-list isolation. I removed
+the provisional visibility overrides after tracing their effect on guest updates.
+The renderer still uses the round 4 visibility set.
+
+The native camera path is `0003FA50` followed by `00042690` and `00311510`.
+It publishes the view at `977CE0`, projection at `977D20`, and FOV at `977E30`.
+I can't widen that global camera without changing script and targeting tests.
+`00311AF0` and `00311D10` both have callers in the script-condition dispatcher
+`00011840`; `00311AF0` also gates the targeting raycast at return PC `1510F2`.
+
+`001CB730` is the main render-bound predicate. It transforms a local sphere
+through its object matrix and the native view, writes native camera Z through
+optional EDX, then tests near, far and side bounds. The depth output is needed
+even for a rejected draw. Its confirmed render-list callers return to
+`1CA8D5`, `1CAB9F`, `1CAD3C`, `1CB00D`, `1CB1A4` and `19B178`.
+The map path is `001CACA0`: it consumes the 0x54-byte map-piece records registered
+by `00307F40` and `00307FD0`, then queues their parts. Registration selects loaded
+chunks and piece indices without a camera test.
+
+There are further draw-bound checks in `001ABF10` (return PC `1AC68F`) and
+`00311AF0` (return PCs `19BB26`, `1A616E`, `1A674E`, `24D9BD`). Three other
+`001CB730` callers, at return PCs `1A11EA`, `1A4D30` and `1AAB9C`, run
+once-per-frame callbacks before their draw callbacks. Their update side effects
+still need tracing. This is not a complete list of safe bypasses.
+
+The apparent render-only boundary has feedback into later guest work:
+
+| Guest State | Producer and Consumer |
+| --- | --- |
+| `BCD2F0`, outer queue count | `001CA870` increments it after visibility admission and rejects at `0x180`. Records start at `8C2558`, with a 24-byte stride. |
+| `BCD2F8`, part queue count | `001CA870`, `001CACA0` and `001CB110` allocate from `8C1558`, with a 16-byte stride and a `0x100` limit. |
+| `BCD2F4`, `BCD2FC`, prior counts | `001CA790`, at `1CA7DE`, copies the current counts here before resetting them. |
+| Effect generation | `0005A7F0`, at `5B308` and `5B329`, tests both prior counts and can skip a block containing effect allocation and random generation at `5B422`. |
+| Effect lifetime | `000F8F10`, at `F8F9C`, tests the prior outer count against a record threshold, can clear its timer at offset `0x18`, then enters `000FA140` at `F8FD4`. |
+
+Accepting every rejected draw changes that feedback before a queue fills.
+Decrementing a counter after an extra draw isn't safe either: these counters
+also select storage, and admitting a parent exposes child traversal that the
+native frame never performed. Reusing a slot would overwrite an earlier render
+record. The native counts need their own accounting, including parent admission
+and native capacity behavior, while the broader set needs separate storage.
+
+Other render capacities need checking along that path: `C05E38` against `0x200`,
+`C05E3C` against `0x400`, and the node pool at `950A78`, whose next pointer is
+`954724`. `render_list.c` extends allocation through `00308BF0` by 4096 nodes,
+but the game's inlined allocators still stop at 768. Increasing visibility alone
+therefore doesn't establish that all newly visible geometry reaches the tape.
+
+The retained-camera boundary itself is already suitable: `CaptureEyeDraw` saves
+each draw's exact view and projection, programmable position constants are
+checked against that pair, and replay hashes the immutable camera snapshots.
+The eye cache resets at each replay and uses that eye frame's located FOV and
+pose. I haven't changed those paths or claimed the round 5 yaw/pitch, cost or
+alternating-FOV acceptance gates from this source trace.
+
+To reproduce the trace, generate the player's source and inspect the functions
+above in `recomp_0004.c`, `recomp_0008.c`, `recomp_0014.c` and `recomp_0016.c`.
+Search all generated files for `BCD2F0`, `BCD2F4`, `BCD2F8`, `BCD2FC` and calls
+to `001CB730`, `00311AF0`, `00311D10`, rather than limiting the search to the
+camera builder. Keep the generated source outside Git.
+
+The unchanged round 4 source built as an AArch64 VR package and passed its ELF
+checks during this investigation. The host checks passed 2/2. After removing
+the provisional hooks, all 205 flat compiler commands match the starting tree
+with `NGB_VR=OFF`. The only retained change is this investigation record;
+round 5 still has no accepted implementation or new performance numbers.
+
+## Round 6: Presentation Gate
+
+Updated 2026-12-02. Round 6 remains pending until round 5 passes and is committed.
+Fresh tracked eyes still replay the newest completed 60 Hz game frame.
+
+The interpolation adapter needs producer timestamps separate from renderer
+publication time, a conversion from XR predicted time to the same monotonic
+clock, and one retained pair and fraction latched for both eyes. Cuts, broken
+tapes and freeze transitions need a coherent snapshot fallback. Guest vblank,
+audio and input clocks stay unchanged.
+
+The flat interpolation path can't be enabled unchanged for retained eyes.
+`ReplayDraw` blends programmable position constants, while eye correction uses
+the retained draw's exact native VP inverse. The sampled destination camera
+must stay separate from that source camera. Retained input-assembler buffers
+also bypass the flat path's guest-header redirects, so CPU mesh interpolation
+needs to operate on compatible owned buffers. No display-cadence improvement
+is claimed here.
+
 ## Later Rounds
 
 Round 5 needs wider guest visibility: the eye FOV can expose geometry that the original game camera culled. Round 6 needs game-frame interpolation against predicted display time; fresh eye poses still redraw the newest 60 Hz game frame here. Round 7 needs a semantic HUD plane, including the health and mission text currently skipped. Round 8 needs frame-latched menu/movie/cinema composition and camera-cut history policy. Menus aren't a usable VR interface yet.
