@@ -13,7 +13,8 @@ import numpy as np
 
 def camera(prefix, eye):
     lines = Path(f"{prefix}-{eye}.txt").read_text().splitlines()
-    return tuple(np.array([float(v) for v in line.split()[1:]]) for line in lines[1:3])
+    return tuple(np.array([float(v) for v in next(line for line in lines if line.startswith(key + " ")).split()[1:]])
+                 for key in ("fov", "pose"))
 
 
 def picture(prefix, eye):

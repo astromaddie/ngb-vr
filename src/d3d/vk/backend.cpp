@@ -534,6 +534,10 @@ struct Target {
     uint32_t addr = 0;         // its guest memory (physical)
     uint64_t stamp = 0;        // the CPU's writes to that memory when last drawn into (StampTarget)
     bool stamped = false;
+#ifdef NGB_VR
+    bool eye_dependent = false;
+    uint32_t eye_owner = 0, retained_generation = 0;
+#endif
 };
 
 struct Tex {
@@ -851,9 +855,14 @@ private:
     uint64_t eye_gpu_sum_ = 0, eye_gpu_peak_ = 0, eye_gpu_samples_ = 0;
     std::set<VkImage> eye_images_seen_;
     uint32_t eye_stereo_ = 0, eye_program_ = 0, eye_screen_ = 0, eye_other_ = 0;
+    uint32_t eye_program_drawn_ = 0, eye_effects_ = 0, eye_shared_ = 0, eye_temporal_ = 0;
+    std::set<uint64_t> eye_written_;
     bool PrepareEyeDraw(const RetainedDraw&);
+    void LogEyeDraw(const RetainedDraw&, const char*, const char*);
+    void CaptureEyeDraw(const State&, Target*, Target*);
     ngb::vr::NativeCamera draw_eye_camera_, last_native_camera_;
     bool draw_eye_camera_valid_ = false, eye_camera_cached_ = false;
+    uint8_t draw_eye_scene_coords_ = 0;
     uint32_t eye_submission_serial_ = 0;
     std::vector<std::shared_ptr<char>> eye_pins_[2];
     void EyePresent(Target&);
@@ -2300,6 +2309,13 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
 Target* VulkanBackend::MakeTarget(const Surface&, bool depth, uint64_t key, uint32_t w, uint32_t h, uint32_t iw,
                                   uint32_t ih, uint32_t samples) {
     Target t;
+#ifdef NGB_VR
+    if (eye_frame_) {
+        t.eye_owner = eye_target_->eye + 1;
+        t.retained_generation = retained_replay_->present;
+        t.eye_dependent = retained_replay_->scene_targets.count(key) != 0;
+    }
+#endif
     t.gw = w;
     t.gh = h;
     t.samples = samples;
@@ -2772,6 +2788,12 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
     if (ContinuousGlowEnabled() && (flags & kClearTarget)) InvalidateContinuousGlow(s.rt.data);
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
+#ifdef NGB_VR
+    if (eye_frame_) {
+        if (rt) eye_written_.insert(uint64_t(s.rt.data) << 1);
+        if (ds) eye_written_.insert(uint64_t(s.zs.data) << 1 | 1);
+    }
+#endif
     if (!rt && !ds) return;
     // the targets as the draws would bind them, so the clear lands in the same pass
     Target* brt = EnsureTarget(s.rt, false);
@@ -3739,6 +3761,7 @@ void VulkanBackend::CaptureQuick(QuickPeek& q) {
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
 #ifdef NGB_VR
     draw_eye_camera_valid_ = false;
+    draw_eye_scene_coords_ = 0;
 #endif
     if (!pk_given_) CapturePeek(s, pk_);
     st_.draws++;
@@ -3784,11 +3807,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (!rt && !ds) { st_.notarget++; return; }
 #ifdef NGB_VR
     if (retaining_ && retained_draw_ && !retained_replay_) {
-        retained_draw_->native = {s.transforms[2], s.transforms[3]};
-        retained_draw_->primary = rt && rt->gw >= 640 && rt->gh >= 448;
-        retained_draw_->programmable = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
-        retained_draw_->fixed_camera = !retained_draw_->programmable && !asm_.pretransformed &&
-            std::abs(s.transforms[3][11]) > 0.5f && std::abs(s.transforms[3][15]) < 0.001f;
+        CaptureEyeDraw(s, rt, ds);
     }
 #endif
     if (ContinuousGlowEnabled()) InvalidateContinuousGlow(s.rt.data);
@@ -3853,6 +3872,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vkey = Hash(&fk, sizeof(fk), vkey);
     }
     if (quad) vkey ^= 0xC3C30000;
+#ifdef NGB_VR
+    const bool eye_program = prog && draw_eye_camera_valid_;
+    if (eye_program) vkey ^= 0x5652455945504f53ull;
+#endif
     // a point list: the shader says each point's size (PointHlsl), and a sprite's pixel shader makes its
     // coordinates (SpriteHlsl); made as drawn, not kept in the cache, whose recipes make the plain ones
     bool points = a.topology == Topology::Points;
@@ -3882,7 +3905,11 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         std::lock_guard<std::recursive_mutex> g(cache_mu_);
         vnew = !modules_.count(vkey);
     }
-    if (vnew && !points && !spark_quad) {   // how it is made, for the cache (ShaderCache)
+    if (vnew && !points && !spark_quad
+#ifdef NGB_VR
+        && !eye_program
+#endif
+    ) {   // how it is made, for the cache (ShaderCache)
         std::vector<uint8_t> r;
         if (prog) {
             CurrentVertexProgramRecipe(s.vs->program, a.regs, a.decode, quad, r);
@@ -3897,9 +3924,17 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
     async_now_ = async_;
+#ifdef NGB_VR
+    // A new eye variant has no canonical fallback. Compile it before submitting
+    // this eye instead of leaving its geometry out for one display frame.
+    if (eye_program) async_now_ = false;
+#endif
     VkShaderModule vmod = Module(vkey, [&] {
         std::string src = prog ? VertexProgramHlsl(s.vs->program, a.regs, a.decode)
                                : FixedVertexHlsl(a.regs, a.pretransformed, a.decode, fk);
+#ifdef NGB_VR
+        if (eye_program) src = VertexProgramEyeHlsl(s.vs->program, a.regs, a.decode);
+#endif
         if (spark_quad) src = SparkStrokeHlsl(std::move(src));
         // the quad step for a screen quad -- and for every pretransformed fixed-function draw, as the shader cache
         // rebuilds those (its record has no quad flag; the step does nothing unless QuadSnap turns it on)
@@ -4033,6 +4068,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     static bool noshadow = std::getenv("NGB_D3D_NOSHADOW") != nullptr;   // debugging: no shadow-map passes
     if (noshadow && (info[0].shadow || info[1].shadow || info[2].shadow || info[3].shadow)) return;
     PixelKey pk = MakePixelKey(s, info);
+#ifdef NGB_VR
+    if (retained_draw_ && !retained_replay_) {
+        retained_draw_->texture_modes=pk.tex_modes;
+        retained_draw_->pixel_programmable=pk.programmable;
+    }
+#endif
     pk.quad = quad;
     // The heat haze over lava -- fixed-function sprites blended by their alpha, reading a 512x256 copy of the
     // screen on stage 0 at projected coordinates, clamped -- reads a little past the copy's right edge; clamped there,
@@ -4062,13 +4103,22 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         pk.sprite = 1;
     }
     uint64_t pkey = Hash(&pk, sizeof(pk)) ^ 0x9E3779B97F4A7C15ull;
+#ifdef NGB_VR
+    const bool eye_pixel = eye_frame_ && !eye_frame_->diagnosticIdentity &&
+        (draw_eye_scene_coords_ || (!pk.programmable && (pk.alphakill & 0xf0)));
+    if (eye_pixel) { pkey ^= 0x5652504958454c00ull | draw_eye_scene_coords_; async_now_=false; }
+#endif
     if (IdView()) pkey ^= 0x1D1D1D1D1D1D1D1Dull * uint64_t(IdViewMode());   // other shaders: other modules in the cache
     if (sprite) pkey ^= 0x51D5;
     // debugging: NGB_D3D_PSDEBUG=flat (solid red) | tex (stage 0's texture) | uv | diffuse
     static const char* psdbg = std::getenv("NGB_D3D_PSDEBUG");
     static int flat = psdbg && !std::strcmp(psdbg, "flat");
     if (psdbg) pkey = Hash(psdbg, std::strlen(psdbg), pkey);
-    if (!psdbg && !sprite) {
+    if (!psdbg && !sprite
+#ifdef NGB_VR
+        && !eye_pixel
+#endif
+    ) {
         bool pnew;
         {
             std::lock_guard<std::recursive_mutex> g(cache_mu_);
@@ -4078,6 +4128,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     VkShaderModule pmod = Module(pkey, [&] {
         std::string src = PixelHlsl(pk);
+#ifdef NGB_VR
+        if (eye_pixel) src = PixelEyeHlsl(pk,draw_eye_scene_coords_);
+#endif
         if (sprite) src = SpriteHlsl(std::move(src));
         // NGB_D3D_PSDEBUG=bump | duv | copy: the water's draws only (a bump map in stage 0 displacing stage
         // 2's texture, #16): the ripple texture's raw bytes as sampled (u red, v green: two-tone, as small
@@ -4291,17 +4344,27 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
 #ifdef NGB_VR
     if (retained_draw_) {
-        if (retained_replay_) {
+        if (retained_replay_ && !eye_program && !eye_pixel) {
             pipe = retained_draw_->pipeline;
             k = retained_draw_->pipeline_key;
-        } else {
+        } else if (!retained_replay_) {
             retained_draw_->pipeline = pipe;
             retained_draw_->pipeline_key = k;
         }
     }
+    if (eye_program && (!pipe || k.vs != vkey))
+        ngb_renderer_fatal("A programmable eye draw lost its corrected pipeline.");
+    if (eye_pixel && (!pipe || k.ps != pkey))
+        ngb_renderer_fatal("An eye draw lost its scene-coordinate pipeline.");
+    if (eye_program && eye_frame_->diagnosticCapture)
+        std::fprintf(stderr, "[xr-program] eye=%u draw=%zu shader=%016llx pipeline_vs=%016llx corrected=1 scene_coords=%x texture_modes=%08x\n",
+            eye_target_->eye, retained_at_-1, (unsigned long long)s.vs->hash, (unsigned long long)k.vs,draw_eye_scene_coords_,pk.tex_modes);
 #endif
     async_now_ = false;
     if (!pipe) {
+#ifdef NGB_VR
+        if (eye_frame_) LogEyeDraw(*retained_draw_, "skipped", "canonical-pipeline-not-ready");
+#endif
         st_.nopipe++;
         if (async_) skipped_++;
         return;
@@ -4338,6 +4401,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     c.surf[1] = float(gh);
     c.surf[2] = 1.0f / s.zscale;
     c.surf[3] = float((rt ? rt->img : ds->img).w) / float(gw);   // the target's pixels to the console's
+#ifdef NGB_VR
+    c.eye_raster[0]=float((rt ? rt->img : ds->img).w);
+    c.eye_raster[1]=float((rt ? rt->img : ds->img).h);
+#endif
     if (s.rs[kRsFogEnable]) {
         c.fog[0] = Bits(s.rs[kRsFogStart]);
         c.fog[1] = Bits(s.rs[kRsFogEnd]);
@@ -4873,7 +4940,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         float ox = (2.0f * v.x + v.w + 1.0f) / gw - 1, oy = 1 - (2.0f * v.y + v.h + 1.0f) / gh;
         float vpm[16] = {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, v.max_z - v.min_z, 0, ox, oy, v.min_z, 1};
 #ifdef NGB_VR
-        if (eye_frame_ && retained_draw_->primary && !eye_frame_->diagnosticIdentity) {
+        if (draw_eye_camera_valid_ && !eye_frame_->diagnosticIdentity) {
             vpm[0] = vpm[5] = 1;
             vpm[12] = vpm[13] = 0;
         }
@@ -4917,6 +4984,21 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     } else {
         vc = UploadReused(vc_reuse_, s.vsc.data(), sizeof(s.vsc), ringAlign_);
     }
+#ifdef NGB_VR
+    if (eye_program) {
+        std::array<float,16> correction;
+        if (!ngb::vr::makeClipCorrection(retained_draw_->native, draw_eye_camera_, correction))
+            ngb_renderer_fatal("A retained programmable camera is singular.");
+        const auto& v = s.viewport;
+        float viewport[16] = {1,0,0,0, 0,1,0,0, 0,0,v.max_z-v.min_z,0, 0,0,v.min_z,1};
+        if (eye_frame_->diagnosticIdentity) {
+            viewport[0] = float(v.w) / gw; viewport[5] = float(v.h) / gh;
+            viewport[12] = (2.f*v.x+v.w+1.f)/gw-1;
+            viewport[13] = 1-(2.f*v.y+v.h+1.f)/gh;
+        }
+        float full[16]; MatMul(correction.data(), viewport, full); Transpose(full, c.wvp);
+    }
+#endif
     QuadSnap(s, a, count, quad, rt ? rt->samples : ds ? ds->samples : 1, c);
     bool id_opaque = !a.pretransformed && k.zen && k.zwrite && !k.blend && a.topology == Topology::Triangles &&
                      rt && rt->gw >= 640;
@@ -5093,6 +5175,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         d_.vkCmdDraw(cmd_, a.draw_count, 1, 0, 0);
     }
     if (visq != ~0u) d_.vkCmdEndQuery(cmd_, vis_pool_[slot_], visq);
+#ifdef NGB_VR
+    if (eye_frame_) {
+        eye_written_.insert(retained_draw_->target);
+        if (retained_draw_->depth_target) eye_written_.insert(retained_draw_->depth_target);
+    }
+#endif
     if (rt && ContinuousGlowEnabled()) ApplyContinuousGlow(s,a,count,*rt,c);
     // NGB_D3D_STEP=frame,every: the target after every so many draws of that frame
     if (RetainedReplay()) return;   // canonical trace and step captures belong to canonical draws
@@ -5234,6 +5322,18 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
 void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count, const uint8_t* src_rects,
                          const uint8_t* dst_points) {
+#ifdef NGB_VR
+    if (retaining_ && !retained_replay_)
+        retaining_->copies.emplace_back(uint64_t(src.data) << 1, uint64_t(dst.data) << 1);
+    if (eye_frame_ && !eye_frame_->diagnosticIdentity && retained_replay_->scene_targets.count(uint64_t(src.data) << 1)) {
+        if (!eye_written_.count(uint64_t(src.data) << 1)) {
+            ++eye_temporal_;
+            if (eye_frame_->diagnosticCapture)
+                std::fprintf(stderr, "[xr] copy %08x->%08x skipped=previous-camera-input\n", src.data, dst.data);
+            return;
+        }
+    }
+#endif
     if (ContinuousGlowEnabled()) InvalidateContinuousGlow(dst.data);
     Target* a = EnsureTarget(src, false);
     Target* b = EnsureTarget(dst, false);
@@ -5242,15 +5342,32 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
     EndRendering();
     Barrier(a->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     Barrier(b->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+#ifdef NGB_VR
+    if (eye_frame_ && !eye_frame_->diagnosticIdentity && b->eye_dependent && !b->drawn) {
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+        const VkClearColorValue black{};
+        d_.vkCmdClearColorImage(cmd_, b->img.image, b->img.layout, &black, 1, &range);
+        VkMemoryBarrier2 order{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        order.srcStageMask=order.dstStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        order.srcAccessMask=order.dstAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.memoryBarrierCount=1; dependency.pMemoryBarriers=&order;
+        d_.vkCmdPipelineBarrier2(cmd_,&dependency);
+    }
+#endif
     std::vector<VkImageBlit> rs;
     auto add = [&](int x0, int y0, int x1, int y1, int dx, int dy) {
         VkImageBlit r{};
         r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         float sa = float(a->img.w) / a->gw, sb = float(b->img.w) / b->gw;
-        r.srcOffsets[0] = {int(x0 * sa), int(y0 * sa), 0};
-        r.srcOffsets[1] = {int(x1 * sa), int(y1 * sa), 1};
-        r.dstOffsets[0] = {int(dx * sb), int(dy * sb), 0};
-        r.dstOffsets[1] = {int((dx + x1 - x0) * sb), int((dy + y1 - y0) * sb), 1};
+        float say = sa, sby = sb;
+#ifdef NGB_VR
+        if (eye_frame_) { say = float(a->img.h) / a->gh; sby = float(b->img.h) / b->gh; }
+#endif
+        r.srcOffsets[0] = {int(x0 * sa), int(y0 * say), 0};
+        r.srcOffsets[1] = {int(x1 * sa), int(y1 * say), 1};
+        r.dstOffsets[0] = {int(dx * sb), int(dy * sby), 0};
+        r.dstOffsets[1] = {int((dx + x1 - x0) * sb), int((dy + y1 - y0) * sby), 1};
         rs.push_back(r);
     };
     if (count && src_rects) {
@@ -5270,6 +5387,9 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(rs.size()), rs.data(), VK_FILTER_LINEAR);
     b->drawn = true;
     b->split_due = true;
+#ifdef NGB_VR
+    if (eye_frame_) eye_written_.insert(uint64_t(dst.data) << 1);
+#endif
 }
 
 void VulkanBackend::Dump(Target& t, const char* name) {

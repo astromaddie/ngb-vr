@@ -61,6 +61,8 @@ namespace ngb::vr
     };
     bool makeNativeEye(const NativeCamera &native, const Pose &origin, const View &eye,
                        float worldUnitsPerMeter, NativeCamera &out) noexcept;
+    bool makeClipCorrection(const NativeCamera &native, const NativeCamera &eye,
+                            std::array<float, 16> &out) noexcept;
 
     class XrInterface
     {

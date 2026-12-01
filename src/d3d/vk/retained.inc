@@ -8,6 +8,14 @@ struct VulkanBackend::RetainedDraw {
     bool assembled = false;
     ngb::vr::NativeCamera native;
     bool primary = false, programmable = false, fixed_camera = false;
+    bool program_camera = false, full_screen = false, untextured = false;
+    uint64_t target = 0, depth_target = 0, program_hash = 0;
+    uint32_t width = 0, height = 0;
+    VertexPositionCapture position;
+    float camera_error = 0;
+    std::array<float,4> screen_offset{}, screen_scale{};
+    uint32_t texture_modes = 0;
+    bool pixel_programmable = false;
     VkPipeline pipeline = VK_NULL_HANDLE;
     PipeKey pipeline_key{};
     struct Binding {
@@ -52,6 +60,8 @@ struct VulkanBackend::Retained : RetainedFrame {
     Surface front;
     ngb::vr::NativeCamera camera;
     bool has_camera = false;
+    std::set<uint64_t> scene_targets;
+    std::vector<std::pair<uint64_t,uint64_t>> copies;
     uint64_t camera_hash = 0;
     Image reference;
     uint32_t present = 0;
@@ -169,6 +179,26 @@ void VulkanBackend::CloneRetainedHistory(RetainedHistory& dst, RetainedHistory& 
         if (key & kReplayBits) continue;
         auto& copy = dst.targets_[key];
         copy = target;
+        if (eye_frame_) {
+            copy.eye_owner = eye_target_->eye + 1;
+            copy.retained_generation = retained_replay_->present;
+        }
+        if (eye_frame_ && !eye_frame_->diagnosticIdentity && retained_replay_->scene_targets.count(key)) {
+            // No canonical camera pixels enter an eye-dependent baseline.
+            // Partial writes and attachment LOADs start from this cleared eye.
+            copy.img = {}; copy.ms = {}; copy.fb = {};
+            copy.drawn = copy.ms_stale = copy.split_due = false;
+            copy.eye_dependent = true;
+            const bool primary = target.gw >= 640 && target.gh >= 448;
+            const auto width = primary ? eye_target_->width : target.img.w;
+            const auto height = primary ? eye_target_->height : target.img.h;
+            const auto usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                (target.img.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+            if (!CreateImage(copy.img, target.img.format, width, height, 1, 1, target.img.depth, false, usage) ||
+                (target.samples > 1 && !CreateImage(copy.ms, target.img.format, width, height, 1, 1, target.img.depth,
+                    false, usage, target.samples))) ngb_renderer_fatal("Could not allocate an eye target baseline.");
+            continue;
+        }
         CopyRetainedImage(copy.img, target.img);
         // An undefined image still needs its allocation and shape when first used.
         if (!copy.img.image) {
@@ -179,7 +209,16 @@ void VulkanBackend::CloneRetainedHistory(RetainedHistory& dst, RetainedHistory& 
                 ngb_renderer_fatal("Could not retain an empty render target.");
         }
         CopyRetainedImage(copy.ms, target.ms);
-        CopyRetainedImage(copy.fb, target.fb);
+        if (eye_frame_ && !eye_frame_->diagnosticIdentity) copy.fb = {};
+        else CopyRetainedImage(copy.fb, target.fb);
+    }
+    if (eye_frame_ && !eye_frame_->diagnosticIdentity) {
+        for (auto& image : dst.continuous_glow_) image = {};
+        for (auto& image : dst.glow_soft_) image = {};
+        dst.glow_avg_ = dst.quick_background_ = dst.quick_blur_ = dst.quick_full_ = {};
+        for (auto& record : dst.continuous_record_) record = {};
+        dst.glow_final_ = {}; dst.glow_stage_ = -1; dst.quick_blurred_ = false;
+        return;
     }
     for (int i = 0; i < 3; ++i) CopyRetainedImage(dst.continuous_glow_[i], src.continuous_glow_[i]);
     for (int i = 0; i < 2; ++i) CopyRetainedImage(dst.glow_soft_[i], src.glow_soft_[i]);
@@ -236,6 +275,27 @@ void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
     }
     for (const auto& draw : frame.draws)
         frame.camera_hash = Hash(&draw.native, sizeof draw.native, frame.camera_hash);
+    // Dependence follows actual resolved inputs, including copies. Light-space
+    // shadow and data producers don't become eye-dependent just because a world
+    // draw samples them; only the consumer inherits a scene input's camera.
+    for (const auto& [key, target] : frame.baseline.targets_)
+        if (target.eye_dependent || (target.gw >= 640 && target.gh >= 448)) frame.scene_targets.insert(key);
+    for (const auto& draw : frame.draws)
+        if (draw.primary || ((draw.fixed_camera || draw.program_camera) && frame.has_camera && draw.native.view == frame.camera.view)) {
+            frame.scene_targets.insert(draw.target);
+            if (draw.depth_target) frame.scene_targets.insert(draw.depth_target);
+        }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& draw : frame.draws) for (const auto& binding : draw.textures)
+            if (binding.from_target && frame.scene_targets.count(binding.target))
+                changed |= frame.scene_targets.insert(draw.target).second;
+        for (const auto& [src, dst] : frame.copies)
+            if (frame.scene_targets.count(src)) changed |= frame.scene_targets.insert(dst).second;
+    }
+    for (auto& [key, target] : targets_) if (!(key & kReplayBits))
+        target.eye_dependent = frame.scene_targets.count(key) != 0;
     if (ngb_vr_enabled() && frame.present % 120 == 0)
         std::fprintf(stderr, "[xr] native camera frame=%u available=%d groups=%zu vertices=%llu projection=%g,%g,%g,%g\n",
             frame.present, frame.has_camera, cameras.size(), (unsigned long long)most,
@@ -315,6 +375,8 @@ void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
              &frame.baseline.quick_blur_, &frame.baseline.quick_full_}) pin(*image);
     }
     eye_stereo_ = eye_program_ = eye_screen_ = eye_other_ = 0;
+    eye_program_drawn_ = eye_effects_ = eye_shared_ = eye_temporal_ = 0;
+    eye_written_.clear();
     CloneRetainedHistory(*this, frame.baseline);
     if (eye_frame_ && !eye_frame_->diagnosticIdentity) ClearEyeTargets();
     // Layout transitions on baseline images belong to this queue, but their
@@ -383,6 +445,8 @@ void VulkanBackend::RetainReplayEnd() {
         std::fprintf(stderr, "[xr] eye=%u retained=%u stereo=%u skipped_program=%u skipped_2d=%u skipped_camera=%u identity=%d\n",
             eye_target_->eye, frame.present, eye_stereo_, eye_program_, eye_screen_, eye_other_,
             eye_frame_->diagnosticIdentity);
+        std::fprintf(stderr, "[xr] coverage program=%u effects=%u shared=%u temporal_skipped=%u scene_targets=%zu\n",
+            eye_program_drawn_, eye_effects_, eye_shared_, eye_temporal_, frame.scene_targets.size());
         std::fprintf(stderr, "[xr] finish_ms submit=%.3f retire=%.3f\n",
             std::chrono::duration<double,std::milli>(submitted-ending).count(),
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-submitted).count());
@@ -435,6 +499,9 @@ VkImageView VulkanBackend::BindRetainedTexture(const State& s, int stage, TexInf
         if (!from_target) return binding.image.view;
         auto it = targets_.find(binding.target);
         if (it == targets_.end()) ngb_renderer_fatal("A retained draw lost its render target input.");
+        if (eye_frame_ && (it->second.eye_owner != eye_target_->eye + 1 ||
+            it->second.retained_generation != retained_replay_->present))
+            ngb_renderer_fatal("An eye sampled a target from another replay context.");
         return BindTargetTexture(it->second, binding.desc, info, from_target);
     }
     const uint32_t header = s.textures[size_t(stage)];
