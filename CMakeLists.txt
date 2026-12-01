@@ -27,6 +27,8 @@ add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX)
 # multiply-add, as on x86 and the Xbox.
 option(NGB_STEAM_FRAME "Build for Linux AArch64 on the Steam Frame" OFF)
 option(NGB_FRAME_COMPILE_ONLY "Compile all non-generated units with test stubs when no disc is available" OFF)
+option(NGB_VR "Build the Steam Frame VR title and its OpenXR bridge" OFF)
+option(NGB_VR_PROBE_ONLY "Build only the standalone Steam Frame OpenXR probe" OFF)
 if(NGB_STEAM_FRAME)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
         message(FATAL_ERROR "NGB_STEAM_FRAME requires a Linux AArch64 toolchain")
@@ -36,6 +38,12 @@ if(NGB_STEAM_FRAME)
     # finding it, so find it here where every subdirectory can see it.
     find_package(Threads REQUIRED)
     set(XBOXRECOMP_NV2A_GLIB_LITE ON CACHE BOOL "" FORCE)
+endif()
+if(NGB_VR AND NOT NGB_STEAM_FRAME)
+    message(FATAL_ERROR "NGB_VR is only available for the Steam Frame Vulkan build")
+endif()
+if(NGB_VR_PROBE_ONLY AND NOT NGB_VR)
+    message(FATAL_ERROR "NGB_VR_PROBE_ONLY needs NGB_VR=ON")
 endif()
 
 # Bring-up build: record every indirect-branch target the title reaches, so
@@ -48,6 +56,9 @@ endif()
 
 # The GPU: xemu's NV2A model with its Vulkan renderer (xboxrecomp nv2a_vk).
 option(NGB_NV2A_VK "Render with the NV2A Vulkan model" ON)
+if(NGB_VR AND NOT NGB_NV2A_VK)
+    message(FATAL_ERROR "NGB_VR needs the NV2A Vulkan renderer")
+endif()
 set(XBOXRECOMP_NV2A_VK ${NGB_NV2A_VK} CACHE BOOL "" FORCE)
 set(XBOXRECOMP_SDL_BACKENDS ON CACHE BOOL "" FORCE)   # Windows: same SDL audio/input as Linux
 set(XBOXRECOMP_WIN_VCPU ON CACHE BOOL "" FORCE)        # Windows: one virtual CPU, as on Linux
@@ -82,6 +93,39 @@ endif()
 
 set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/xboxrecomp" CACHE PATH
     "Path to the xboxrecomp toolkit root directory")
+
+if(NGB_VR)
+    if(NOT NGB_FRAME_OPENXR_INCLUDE_DIR OR NOT EXISTS "${NGB_FRAME_OPENXR_INCLUDE_DIR}/openxr/openxr.h")
+        message(FATAL_ERROR "NGB_VR needs NGB_FRAME_OPENXR_INCLUDE_DIR from the pinned OpenXR SDK")
+    endif()
+    set(NGB_VULKAN_HEADERS "${XBOXRECOMP_DIR}/third_party/Vulkan-Headers/include")
+    if(NOT EXISTS "${NGB_VULKAN_HEADERS}/vulkan/vulkan.h")
+        message(FATAL_ERROR "NGB_VR needs Vulkan-Headers from xboxrecomp/third_party/fetch.sh")
+    endif()
+
+    add_library(ngb_vr_bridge STATIC src/vr/bridge.cpp)
+    target_include_directories(ngb_vr_bridge PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(ngb_vr_bridge PUBLIC cxx_std_20)
+    target_compile_options(ngb_vr_bridge PRIVATE ${NGB_OPT_LEVEL} -fno-strict-aliasing)
+
+    add_executable(ngb_frame_vr_probe src/vr/openxr_probe.cpp)
+    target_include_directories(ngb_frame_vr_probe PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${NGB_FRAME_OPENXR_INCLUDE_DIR}"
+        "${NGB_VULKAN_HEADERS}")
+    target_compile_features(ngb_frame_vr_probe PRIVATE cxx_std_20)
+    target_compile_options(ngb_frame_vr_probe PRIVATE ${NGB_OPT_LEVEL} -fno-strict-aliasing)
+    target_link_libraries(ngb_frame_vr_probe PRIVATE ngb_vr_bridge ${CMAKE_DL_LIBS} Threads::Threads m)
+    set_target_properties(ngb_frame_vr_probe PROPERTIES
+        OUTPUT_NAME NGBFrameVRProbe
+        BUILD_RPATH "$ORIGIN/lib")
+endif()
+
+# The probe has no dependency on xboxrecomp or the generated game. Keep this
+# early return so it can be built before the disc-derived source tree exists.
+if(NGB_VR_PROBE_ONLY)
+    return()
+endif()
 
 if(NGB_FRAME_COMPILE_ONLY)
     if(NOT NGB_STEAM_FRAME OR NOT NGB_NV2A_VK)
@@ -299,6 +343,10 @@ if(NGB_NV2A_VK)
     endif()
     target_compile_features(ngb_d3d PRIVATE cxx_std_20)
     target_compile_options(ngb_d3d PRIVATE ${NGB_OPT_LEVEL} -fno-strict-aliasing)
+    if(NGB_VR)
+        target_compile_definitions(ngb_d3d PRIVATE NGB_VR)
+        target_link_libraries(ngb_d3d PRIVATE ngb_vr_bridge)
+    endif()
 endif()
 
 # ── DirectSound on a host mixer (src/audio, src/audio/NOTICE) ────
@@ -339,6 +387,10 @@ else()
     add_executable(${PROJECT_NAME} ${NGB_MAIN_SOURCES})
 endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
+if(NGB_VR)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE NGB_VR)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ngb_vr_bridge)
+endif()
 if(WIN32)   # the resource script includes these: rebuilt when they change, not only ngb.rc
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/ngb.rc PROPERTIES OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/ngb.manifest;${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/ngb.ico")
@@ -359,6 +411,9 @@ if(NGB_FRAME_COMPILE_ONLY)
     # The output gets a distinct name and never enters packaging.
     add_custom_target(ngb_frame_compile_only)
     add_dependencies(ngb_frame_compile_only ${PROJECT_NAME})
+    if(NGB_VR)
+        add_dependencies(ngb_frame_compile_only ngb_frame_vr_probe)
+    endif()
 endif()
 
 if(WIN32)
@@ -391,6 +446,9 @@ else()
     # -rdynamic: the crash handler names the faulting sub_XXXXXXXX via dladdr.
     target_link_options(${PROJECT_NAME} PRIVATE -rdynamic)
     target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS} m)
+endif()
+if(NGB_VR)
+    set_property(TARGET ${PROJECT_NAME} PROPERTY BUILD_RPATH "$ORIGIN/lib")
 endif()
 
 # ── First-run setup window (Qt) ─────────────────────────────────

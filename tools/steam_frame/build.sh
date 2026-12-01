@@ -1,21 +1,60 @@
 #!/usr/bin/env bash
 # Cross-build Ninja Gaiden Black for the Steam Frame from WSL x86-64.
 #
-#   tools/steam_frame/build.sh [--compile-only] [work-dir]
+#   tools/steam_frame/build.sh [--compile-only | --vr | --vr-probe] [work-dir]
 #
 # With no generated game code it compiles the runtime and every hand-written
 # target translation unit using test-only headers in the build tree. Once the
 # disc has been processed by tools/pipeline.sh, the default builds and packages
-# NinjaGaidenBlack. The package never contains the disc or generated code.
+# NinjaGaidenBlack. --vr-probe builds the standalone probe without the disc;
+# --vr enables VR for a Frame game package. Packages never contain game data.
 set -euo pipefail
 
 src="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# Git for Windows writes native drive-letter paths into linked worktrees. WSL
+# doesn't resolve those paths from a checkout mounted under /mnt, so fall back
+# to the mapped worktree Git directory for package metadata.
+git_source() {
+    if git -c "safe.directory=$src" -C "$src" rev-parse --show-toplevel >/dev/null 2>&1; then
+        git -c "safe.directory=$src" -C "$src" "$@"
+        return
+    fi
+    [[ -f "$src/.git" ]] || { echo "Can't find Git metadata for $src" >&2; return 1; }
+    local git_dir
+    git_dir="$(sed -n 's/^gitdir: //p' "$src/.git")"
+    [[ -n "$git_dir" ]] || { echo "Can't read the worktree Git directory in $src/.git" >&2; return 1; }
+    if [[ "$git_dir" =~ ^[A-Za-z]:[/\\] ]]; then
+        command -v wslpath >/dev/null || { echo "wslpath is needed to read this Windows worktree from WSL" >&2; return 1; }
+        git_dir="$(wslpath -u "$git_dir")"
+    elif [[ "$git_dir" != /* ]]; then
+        git_dir="$src/$git_dir"
+    fi
+    git --git-dir="$git_dir" --work-tree="$src" -c "safe.directory=$src" "$@"
+}
 mode=package
-if [[ "${1:-}" == "--compile-only" ]]; then
-    mode=compile-only
+vr=0
+probe_only=0
+work_arg=
+while (($#)); do
+    case "$1" in
+        --compile-only) mode=compile-only ;;
+        --vr) vr=1 ;;
+        --vr-probe) mode=vr-probe; vr=1; probe_only=1 ;;
+        --help|-h)
+            sed -n '2,10p' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        --*) echo "Unknown option: $1" >&2; exit 2 ;;
+        *)
+            [[ -z "$work_arg" ]] || { echo "Only one work directory can be supplied." >&2; exit 2; }
+            work_arg="$1"
+            ;;
+    esac
     shift
-fi
-work="${1:-${NGB_FRAME_WORK:-$HOME/build/ngb-frame}}"
+done
+(( probe_only )) && mode=vr-probe
+work="${work_arg:-${NGB_FRAME_WORK:-$HOME/build/ngb-frame}}"
 mkdir -p -- "$work"
 work="$(cd -- "$work" && pwd)"
 cache="$work/cache"
@@ -59,8 +98,14 @@ if find "$src/src/recomp/gen" -maxdepth 1 -type f -name '*.c' -print -quit 2>/de
     generated=1
 fi
 if [[ "$mode" == package && "$generated" == 0 ]]; then
-    mode=compile-only
-    echo "No generated game code is present. Running the non-generated AArch64 compile check."
+    if (( vr )); then
+        mode=vr-probe
+        probe_only=1
+        echo "No generated game code is present. Building the standalone Frame VR probe."
+    else
+        mode=compile-only
+        echo "No generated game code is present. Running the non-generated AArch64 compile check."
+    fi
 fi
 
 third_party="$src/xboxrecomp/third_party"
@@ -96,9 +141,42 @@ fi
 export NGB_FRAME_SYSROOT="$sysroot"
 export ZIG_GLOBAL_CACHE_DIR="$work/zig-cache" ZIG_LOCAL_CACHE_DIR="$work/zig-cache"
 
+openxr_sha=
+openxr_src=
+openxr_lib=
+if (( vr )); then
+    openxr_version=1.1.63
+    openxr_sha=5b8dac0608f49498fe8e95f562fe6bcf0bc781e561f137348a8c251d06a88b6f
+    openxr_url="https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-$openxr_version.tar.gz"
+    openxr_archive="$cache/OpenXR-SDK-release-$openxr_version.tar.gz"
+    openxr_src="$work/openxr-src"
+    openxr_lib="$work/openxr/lib/libopenxr_loader.so.$openxr_version"
+    if [[ ! -f "$openxr_lib" || ! -f "$openxr_src/include/openxr/openxr.h" ]]; then
+        if [[ ! -f "$openxr_archive" ]]; then
+            download_part="$openxr_archive.part.$$"
+            curl --fail --location --retry 3 --output "$download_part" "$openxr_url"
+            mv -- "$download_part" "$openxr_archive"
+            download_part=
+        fi
+        echo "$openxr_sha  $openxr_archive" | sha256sum --check --quiet ||
+            { echo "SHA-256 mismatch: OpenXR SDK $openxr_version" >&2; exit 2; }
+        rm -rf -- "$openxr_src" "$work/openxr-build" "$work/openxr"
+        mkdir -p -- "$openxr_src"
+        tar -xzf "$openxr_archive" -C "$openxr_src" --strip-components=1
+        cmake -S "$openxr_src" -B "$work/openxr-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_TOOLCHAIN_FILE=$src/tools/steam_frame/linux-arm64-frame.cmake" \
+            -DDYNAMIC_LOADER=ON -DBUILD_TESTS=OFF -DBUILD_API_LAYERS=OFF \
+            -DBUILD_WITH_WAYLAND_HEADERS=OFF -DBUILD_WITH_XCB_HEADERS=OFF \
+            -DBUILD_WITH_SYSTEM_JSONCPP=OFF "-DCMAKE_INSTALL_PREFIX=$work/openxr" -DCMAKE_INSTALL_LIBDIR=lib
+        cmake --build "$work/openxr-build" --parallel "$jobs"
+        cmake --install "$work/openxr-build"
+    fi
+fi
+
 # glslang 16 with HLSL, static, as the Android build has it. The sysroot's is
 # 12.0, which lacks glslang_shader_set_entry_point (src/d3d/vk/spirv.cpp) and
 # isn't in the Steam Runtime that runs the game anyway.
+if [[ "$mode" != vr-probe ]]; then
 glslang=16.0.0
 glslang_sha=172385478520335147d3b03a1587424af0935398184095f24beab128a254ecc7
 deps="$work/deps-$glslang"
@@ -120,13 +198,19 @@ if [[ ! -f "$deps/lib/libglslang.a" ]]; then
     rm -rf -- "$work/glslang-src" "$work/glslang-build"
 fi
 export NGB_FRAME_DEPS="$deps"
+fi
 
 build="$work/frame"
 cmake_args=(
     -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release
     "-DCMAKE_TOOLCHAIN_FILE=$src/tools/steam_frame/linux-arm64-frame.cmake"
-    -DNGB_STEAM_FRAME=ON -DNGB_NV2A_VK=ON
+    -DNGB_STEAM_FRAME=ON -DNGB_NV2A_VK=ON -DNGB_VR_PROBE_ONLY=OFF
 )
+if (( vr )); then
+    cmake_args+=(-DNGB_VR=ON "-DNGB_FRAME_OPENXR_INCLUDE_DIR=$openxr_src/include")
+else
+    cmake_args+=(-DNGB_VR=OFF)
+fi
 if [[ "$mode" == compile-only ]]; then
     cmake_args+=(-DNGB_FRAME_COMPILE_ONLY=ON)
     cmake "${cmake_args[@]}"
@@ -141,19 +225,64 @@ if [[ "$mode" == compile-only ]]; then
 fi
 
 cmake_args+=(-DNGB_FRAME_COMPILE_ONLY=OFF)
-cmake "${cmake_args[@]}"
-cmake --build "$build" --target ninja_gaiden_black --parallel "$jobs"
+if [[ "$mode" == vr-probe ]]; then
+    cmake_args+=(-DNGB_VR_PROBE_ONLY=ON)
+    cmake "${cmake_args[@]}"
+    cmake --build "$build" --target ngb_frame_vr_probe --parallel "$jobs"
 
-git_args=(-c "safe.directory=$src" -C "$src")
-revision="$(git "${git_args[@]}" rev-parse --short=12 HEAD)"
-working_changes="$(git "${git_args[@]}" status --porcelain)"
+    revision="$(git_source rev-parse --short=12 HEAD)"
+    working_changes="$(git_source status --porcelain)"
+    state=clean
+    [[ -z "$working_changes" ]] || state=dirty
+    build_id="$revision"
+    [[ "$state" == clean ]] || build_id="$revision-dirty-$(date +%Y%m%d-%H%M%S)"
+    export NGB_SOURCE_REVISION="$revision" NGB_SOURCE_STATE="$state"
+
+    package="$work/package/NGBFrameVRProbe-$build_id"
+    mkdir -p -- "$work/package"
+    [[ ! -e "$package" ]] || {
+        echo "Package already exists at $package; choose another NGB_FRAME_WORK directory." >&2
+        exit 2
+    }
+    mkdir -p -- "$package/lib" "$package/licenses"
+    cp -- "$build/NGBFrameVRProbe" "$package/NGBFrameVRProbe"
+    cp -L -- "$openxr_lib" "$package/lib/libopenxr_loader.so.1"
+    cp -- "$openxr_src/LICENSE" "$package/licenses/OpenXR.txt"
+    chmod +x "$package/NGBFrameVRProbe"
+    if strip_tool="$(command -v aarch64-linux-gnu-strip || command -v llvm-strip || true)" && [[ -n "$strip_tool" ]]; then
+        "$strip_tool" --strip-debug "$package/NGBFrameVRProbe"
+        "$strip_tool" --strip-debug "$package/lib/libopenxr_loader.so.1"
+    fi
+    python3 "$src/tools/steam_frame/validate_elf.py" --sysroot "$sysroot" \
+        --output "$work/ELF-CHECK-$build_id.json" \
+        "NGBFrameVRProbe=$package/NGBFrameVRProbe" "libopenxr_loader.so.1=$package/lib/libopenxr_loader.so.1"
+    python3 "$src/tools/steam_frame/write_metadata.py" --source "$src" --package "$package" \
+        --pin "sysroot=$sysroot_sha" --pin "zig=$zig_version" --pin "openxr-sdk-1.1.63=$openxr_sha"
+    echo "Package: $package"
+    exit 0
+fi
+
+cmake_args+=(-DNGB_VR_PROBE_ONLY=OFF)
+cmake "${cmake_args[@]}"
+targets=(ninja_gaiden_black)
+if (( vr )); then
+    targets+=(ngb_frame_vr_probe)
+fi
+cmake --build "$build" --target "${targets[@]}" --parallel "$jobs"
+
+revision="$(git_source rev-parse --short=12 HEAD)"
+working_changes="$(git_source status --porcelain)"
 state=clean
 [[ -z "$working_changes" ]] || state=dirty
 build_id="$revision"
 [[ "$state" == clean ]] || build_id="$revision-dirty-$(date +%Y%m%d-%H%M%S)"
 export NGB_SOURCE_REVISION="$revision" NGB_SOURCE_STATE="$state"
 
-package="$work/package/NGBFrame-$build_id"
+package_title=NGBFrame
+if (( vr )); then
+    package_title=NGBFrameVR
+fi
+package="$work/package/$package_title-$build_id"
 mkdir -p -- "$work/package"
 [[ ! -e "$package" ]] || {
     echo "Package already exists at $package; choose another NGB_FRAME_WORK directory." >&2
@@ -163,15 +292,34 @@ mkdir -- "$package" "$package/licenses"
 cp -- "$build/NinjaGaidenBlack" "$package/NinjaGaidenBlack"
 cp -- "$src/tools/steam_frame/LAUNCH-STEAM-FRAME.sh" "$package/"
 chmod +x "$package/NinjaGaidenBlack" "$package/LAUNCH-STEAM-FRAME.sh"
+if (( vr )); then
+    mkdir -p -- "$package/lib"
+    cp -- "$build/NGBFrameVRProbe" "$package/NGBFrameVRProbe"
+    cp -L -- "$openxr_lib" "$package/lib/libopenxr_loader.so.1"
+fi
 if strip_tool="$(command -v aarch64-linux-gnu-strip || command -v llvm-strip || true)" && [[ -n "$strip_tool" ]]; then
     "$strip_tool" --strip-debug "$package/NinjaGaidenBlack"
+    if (( vr )); then
+        "$strip_tool" --strip-debug "$package/NGBFrameVRProbe"
+        "$strip_tool" --strip-debug "$package/lib/libopenxr_loader.so.1"
+    fi
 fi
 for license in "$src/LICENSE" "$src/xboxrecomp/LICENSE" "$src/src/d3d/NOTICE" "$src/src/audio/NOTICE"; do
     [[ -f "$license" ]] && cp -- "$license" "$package/licenses/$(basename "$(dirname "$license")")-$(basename "$license")"
 done
+if (( vr )); then
+    cp -- "$openxr_src/LICENSE" "$package/licenses/OpenXR.txt"
+fi
 bash -n "$package/LAUNCH-STEAM-FRAME.sh"
+elf_args=("NinjaGaidenBlack=$package/NinjaGaidenBlack")
+if (( vr )); then
+    elf_args+=("NGBFrameVRProbe=$package/NGBFrameVRProbe" "libopenxr_loader.so.1=$package/lib/libopenxr_loader.so.1")
+fi
 python3 "$src/tools/steam_frame/validate_elf.py" --sysroot "$sysroot" \
-    --output "$work/ELF-CHECK-$build_id.json" "NinjaGaidenBlack=$package/NinjaGaidenBlack"
-python3 "$src/tools/steam_frame/write_metadata.py" --source "$src" --package "$package" \
-    --pin "sysroot=$sysroot_sha" --pin "zig=$zig_version"
+    --output "$work/ELF-CHECK-$build_id.json" "${elf_args[@]}"
+metadata_args=(--pin "sysroot=$sysroot_sha" --pin "zig=$zig_version")
+if (( vr )); then
+    metadata_args+=(--pin "openxr-sdk-1.1.63=$openxr_sha")
+fi
+python3 "$src/tools/steam_frame/write_metadata.py" --source "$src" --package "$package" "${metadata_args[@]}"
 echo "Package: $package"
