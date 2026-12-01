@@ -3,8 +3,8 @@ cmake_minimum_required(VERSION 3.20)
 # ============================================================================
 # Ninja Gaiden Black - static recompilation (xboxrecomp)
 #
-# Native Linux (x86-64), Windows, macOS (arm64) and Android (arm64, packaging/android) builds. The generated code comes from the
-# xboxrecomp pipeline (see README.md); it is not checked in.
+# Native Linux (x86-64), Steam Frame Linux (arm64), Windows, macOS (arm64) and Android (arm64, packaging/android).
+# The generated code comes from the xboxrecomp pipeline (see README.md); it is not checked in.
 # ============================================================================
 
 project(ninja_gaiden_black C CXX)
@@ -22,6 +22,21 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX)
+
+# The Steam Frame: Linux AArch64 (tools/steam_frame, docs/STEAM_FRAME.md). chars signed and no fused
+# multiply-add, as on x86 and the Xbox.
+option(NGB_STEAM_FRAME "Build for Linux AArch64 on the Steam Frame" OFF)
+option(NGB_FRAME_COMPILE_ONLY "Compile all non-generated units with test stubs when no disc is available" OFF)
+if(NGB_STEAM_FRAME)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        message(FATAL_ERROR "NGB_STEAM_FRAME requires a Linux AArch64 toolchain")
+    endif()
+    add_compile_options(-fsigned-char -ffp-contract=off)
+    # The sniper sysroot's glslang package links Threads::Threads without
+    # finding it, so find it here where every subdirectory can see it.
+    find_package(Threads REQUIRED)
+    set(XBOXRECOMP_NV2A_GLIB_LITE ON CACHE BOOL "" FORCE)
+endif()
 
 # Bring-up build: record every indirect-branch target the title reaches, so
 # tools/feedback.sh can reseed function detection with them. Applies to the
@@ -67,14 +82,61 @@ endif()
 
 set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/xboxrecomp" CACHE PATH
     "Path to the xboxrecomp toolkit root directory")
+
+if(NGB_FRAME_COMPILE_ONLY)
+    if(NOT NGB_STEAM_FRAME OR NOT NGB_NV2A_VK)
+        message(FATAL_ERROR "NGB_FRAME_COMPILE_ONLY needs the Linux AArch64 Frame toolchain and Vulkan renderer")
+    endif()
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(NGB_FRAME_STUB_DIR "${CMAKE_BINARY_DIR}/frame-compile-stubs")
+    file(MAKE_DIRECTORY "${NGB_FRAME_STUB_DIR}/recomp/gen")
+    configure_file("${XBOXRECOMP_DIR}/templates/runtime/recomp_types.h"
+                   "${NGB_FRAME_STUB_DIR}/recomp_types.h" COPYONLY)
+    configure_file("${XBOXRECOMP_DIR}/templates/runtime/recomp_types.h"   # (src/fibers.c's recomp/gen/ include)
+                   "${NGB_FRAME_STUB_DIR}/recomp/gen/recomp_types.h" COPYONLY)
+    configure_file("${XBOXRECOMP_DIR}/templates/runtime/recomp_regs.h"
+                   "${NGB_FRAME_STUB_DIR}/recomp_regs.h" COPYONLY)
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/steam_frame/make_compile_stubs.py"
+                --source "${CMAKE_CURRENT_SOURCE_DIR}/src" --output "${NGB_FRAME_STUB_DIR}"
+        RESULT_VARIABLE stub_result)
+    if(NOT stub_result EQUAL 0)
+        message(FATAL_ERROR "Could not create the no-disc compile stubs")
+    endif()
+    include_directories(BEFORE "${NGB_FRAME_STUB_DIR}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/steam_frame/make_compile_stubs.py"
+                 "${XBOXRECOMP_DIR}/templates/runtime/recomp_types.h"
+                 "${XBOXRECOMP_DIR}/templates/runtime/recomp_regs.h")
+endif()
+
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
+
+# nv2a_vk's shim/hw/xbox/nv2a is a git symlink to xemu/. A Windows checkout
+# (core.symlinks off) writes it as a one-line text file, which breaks a WSL build
+# from that tree. Then the build tree gets the link instead. A real checkout
+# skips this.
+set(NGB_NV2A_SHIM_LINK "${XBOXRECOMP_DIR}/src/nv2a_vk/shim/hw/xbox/nv2a")
+if(TARGET xbox_nv2a_vk AND NOT IS_DIRECTORY "${NGB_NV2A_SHIM_LINK}" AND CMAKE_HOST_UNIX)
+    set(NGB_NV2A_SHIM_FIX "${CMAKE_BINARY_DIR}/nv2a-shim")
+    file(MAKE_DIRECTORY "${NGB_NV2A_SHIM_FIX}/hw/xbox")
+    file(CREATE_LINK "${XBOXRECOMP_DIR}/src/nv2a_vk/xemu" "${NGB_NV2A_SHIM_FIX}/hw/xbox/nv2a" SYMBOLIC)
+    target_include_directories(xbox_nv2a_vk BEFORE PRIVATE "${NGB_NV2A_SHIM_FIX}")
+endif()
 
 # ── Recompiled code ─────────────────────────────────────────────
 
 # CONFIGURE_DEPENDS: a regenerated tree can add or drop chunks.
-file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
-if(NOT RECOMP_GEN_SOURCES)
-    message(FATAL_ERROR "src/recomp/gen is empty: run the recomp pipeline first (README.md)")
+if(NGB_FRAME_COMPILE_ONLY)
+    # TEST ONLY: tools/steam_frame/make_compile_stubs.py wrote this stand-in for
+    # the generated code into the build tree. build.sh never packages it.
+    set(NGB_FRAME_RECOMP_STUB "${NGB_FRAME_STUB_DIR}/recomp_stub.c")
+    set(RECOMP_GEN_SOURCES "${NGB_FRAME_RECOMP_STUB}")
+else()
+    file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
+    if(NOT RECOMP_GEN_SOURCES)
+        message(FATAL_ERROR "src/recomp/gen is empty: run the recomp pipeline first (README.md)")
+    endif()
 endif()
 
 # The generated chunks are ~2 MB of C each. They are an object library so
@@ -209,7 +271,7 @@ endif()
 # ── The Direct3D renderer (docs/renderer.md, src/d3d/NOTICE) ────
 
 if(NGB_NV2A_VK)
-    if(APPLE OR ANDROID)
+    if(APPLE OR ANDROID OR NGB_STEAM_FRAME)
         find_package(glslang CONFIG REQUIRED)
     endif()
     set(XRTP ${XBOXRECOMP_DIR}/third_party)
@@ -232,7 +294,7 @@ if(NGB_NV2A_VK)
     if(WIN32 AND XBOXRECOMP_WIN_VCPU)
         target_compile_definitions(ngb_d3d PRIVATE XBOX_WIN_VCPU)
     endif()
-    if(APPLE OR ANDROID)
+    if(APPLE OR ANDROID OR NGB_STEAM_FRAME)
         target_link_libraries(ngb_d3d PRIVATE glslang::glslang glslang::glslang-default-resource-limits)
     endif()
     target_compile_features(ngb_d3d PRIVATE cxx_std_20)
@@ -292,6 +354,13 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${XBOXRECOMP_DIR}/src
 )
 
+if(NGB_FRAME_COMPILE_ONLY)
+    # Link the actual host program against generated-code stand-ins in the build tree.
+    # The output gets a distinct name and never enters packaging.
+    add_custom_target(ngb_frame_compile_only)
+    add_dependencies(ngb_frame_compile_only ${PROJECT_NAME})
+endif()
+
 if(WIN32)
     # A GUI program (no console window); main() attaches to a parent console.
     set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME NinjaGaidenBlack
@@ -314,7 +383,11 @@ elseif(ANDROID)
     target_include_directories(${PROJECT_NAME} PRIVATE ${NGB_ADRENOTOOLS_INCLUDE})
     target_link_libraries(${PROJECT_NAME} PRIVATE ${NGB_ADRENOTOOLS} ${NGB_LINKERNSBYPASS})
 else()
-    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME NinjaGaidenBlack)
+    if(NGB_FRAME_COMPILE_ONLY)
+        set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME NinjaGaidenBlack-frame-compile-stub)
+    else()
+        set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME NinjaGaidenBlack)
+    endif()
     # -rdynamic: the crash handler names the faulting sub_XXXXXXXX via dladdr.
     target_link_options(${PROJECT_NAME} PRIVATE -rdynamic)
     target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS} m)
@@ -333,6 +406,19 @@ endif()
 
 function(ngb_arcade_program target output gen_dir xbe dsound)
     file(GLOB gen_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/${gen_dir}/*.c")
+    if(NGB_FRAME_COMPILE_ONLY)
+        # TEST ONLY: its hand-written host compiled against the stand-in recomp_funcs.h, never linked
+        add_library(${target}_frame_check OBJECT
+            src/trilogy/main.c src/audio/dsound_hooks_arcade.c src/audio/dsound_orig_${dsound}.c)
+        target_link_libraries(${target}_frame_check PRIVATE xboxrecomp xbox_nv2a_vk)
+        target_compile_definitions(${target}_frame_check PRIVATE NGB_NV2A_VK TRILOGY_XBE="${xbe}")
+        target_include_directories(${target}_frame_check PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/audio
+            ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel
+            ${XBOXRECOMP_DIR}/src/nv2a_vk/host ${XBOXRECOMP_DIR}/third_party/stb)
+        add_dependencies(ngb_frame_compile_only ${target}_frame_check)
+        return()
+    endif()
     if(NOT gen_sources OR NOT NGB_NV2A_VK)
         return()
     endif()
