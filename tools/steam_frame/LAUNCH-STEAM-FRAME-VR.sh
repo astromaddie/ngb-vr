@@ -8,7 +8,7 @@ mkdir -p "$state/logs" "$state/shaders"
 log="$state/logs/run.log"
 [ ! -f "$log" ] || mv -f "$log" "$state/logs/run.previous.log"
 export NGB_SAVE_DIR="$state" NGB_CONFIG_DIR="$state"
-export NV2A_SHADER_CACHE="$state/shaders" NGB_NO_ICON=1 NGB_NO_SETTINGS=1
+export NV2A_SHADER_CACHE="$state/shaders" NGB_NO_ICON=1
 export NGB_VR=1 NGB_RENDERER=d3d NGB_D3D_THREAD=1
 export NGB_GAME_DIR="${NGB_GAME_DIR:-$XDG_DATA_HOME/NGBFrame/game}"
 if [ -f "$state/diag.env" ]; then

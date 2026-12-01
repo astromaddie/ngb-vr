@@ -5,6 +5,8 @@
 #define VK_NO_PROTOTYPES
 #include "vr/openxr_host.h"
 #include "vr/vulkan_hooks.h"
+#include "vr/openxr_input.h"
+#include "vr/recenter.h"
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <algorithm>
@@ -181,9 +183,9 @@ public:
     XrSessionState m_sessionState = XR_SESSION_STATE_UNKNOWN;
     bool m_hasRefreshRate = false, running = false, exit_sent = false;
     bool desk_guard = std::getenv("NGB_VR_DESK") != nullptr;
-    XrActionSet desk_set = XR_NULL_HANDLE;
-    XrAction desk_button = XR_NULL_HANDLE;
-    XrAction desk_trigger = XR_NULL_HANDLE, desk_stick = XR_NULL_HANDLE;
+    bool recenter_pending = false;
+    XrTime reference_change_time = 0;
+    ngb::vr::Pose local_offset;
     Clock::time_point started = Clock::now();
     ngb::vr::Pose head_origin;
     bool have_head_origin = false, diagnostic_identity = false;
@@ -249,10 +251,11 @@ public:
 
             m_hasRefreshRate = hasExtension(extensions, kRefreshRate);
             std::vector<std::string> enabledNames{kVulkanEnable, kVulkanEnable2};
-            if (desk_guard) {
-                if (!hasExtension(extensions, "XR_VALVE_frame_controller_interaction")) return false;
-                enabledNames.emplace_back("XR_VALVE_frame_controller_interaction");
+            if (!hasExtension(extensions, "XR_VALVE_frame_controller_interaction")) {
+                std::fprintf(stderr, "[xr] Frame controller interaction extension missing\n");
+                return false;
             }
+            enabledNames.emplace_back("XR_VALVE_frame_controller_interaction");
             if (m_hasRefreshRate)
                 enabledNames.emplace_back(kRefreshRate);
             std::vector<const char *> enabled;
@@ -528,6 +531,28 @@ public:
                 view.fov = {xrViews[i].fov.angleLeft, xrViews[i].fov.angleRight,
                             xrViews[i].fov.angleUp, xrViews[i].fov.angleDown};
             }
+            if (reference_change_time && displayTimeNs >= reference_change_time) {
+                recenter_pending = true;
+                reference_change_time = 0;
+            }
+            if (recenter_pending && have_head_origin) {
+                recenter_pending = false;
+                const auto offset = ngb::vr::recenteredSpace(local_offset, head_origin, views);
+                XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+                info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+                info.poseInReferenceSpace.orientation = {offset.orientation[0], offset.orientation[1],
+                                                        offset.orientation[2], offset.orientation[3]};
+                info.poseInReferenceSpace.position = {offset.positionMeters[0], offset.positionMeters[1],
+                                                     offset.positionMeters[2]};
+                XrSpace next = XR_NULL_HANDLE;
+                if (!checkXr(m_xr.createReferenceSpace(m_session, &info, &next), "recentre LOCAL")) return false;
+                m_xr.destroySpace(m_localSpace);
+                m_localSpace = next;
+                local_offset = offset;
+                std::fprintf(stderr, "[xr-input] recentred at display_ns=%lld; native camera unchanged\n", (long long)displayTimeNs);
+                // Re-locate and submit both eyes in this same new reference space.
+                return locateViews(displayTimeNs, views);
+            }
             return true;
         }
 
@@ -677,80 +702,11 @@ public:
         m_vk.getFormatProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
             get(instance, "vkGetPhysicalDeviceFormatProperties"));
         m_vk.deviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(get(instance, "vkDeviceWaitIdle"));
-        if (!m_vk.getFormatProperties || !createSession() || !createSwapchains() || !createDeskGuard()) return false;
+        if (!m_vk.getFormatProperties || !createSession() || !createSwapchains() || !ngb::vr::attachInput(m_getXrProc, m_instance, m_session)) return false;
         std::fprintf(stderr, "[xr] borrowed renderer device, queue family=%u index=0\n", family);
         return true;
     }
     bool waitFrame(ngb::vr::FrameTiming& timing) override { timing = m_currentTiming; return true; }
-    bool createDeskGuard() {
-        if (!desk_guard) return true;
-        XrActionSetCreateInfo set{XR_TYPE_ACTION_SET_CREATE_INFO};
-        std::strcpy(set.actionSetName, "desk_guard");
-        std::strcpy(set.localizedActionSetName, "Desk Check");
-        if (!checkXr(m_xr.createActionSet(m_instance, &set, &desk_set), "xrCreateActionSet")) return false;
-        XrActionCreateInfo action{XR_TYPE_ACTION_CREATE_INFO};
-        action.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
-        std::strcpy(action.actionName, "stop_on_input");
-        std::strcpy(action.localizedActionName, "Stop Check");
-        if (!checkXr(m_xr.createAction(desk_set, &action, &desk_button), "xrCreateAction")) return false;
-        action.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
-        std::strcpy(action.actionName, "trigger");
-        std::strcpy(action.localizedActionName, "Trigger");
-        if (!checkXr(m_xr.createAction(desk_set, &action, &desk_trigger), "xrCreateAction")) return false;
-        action.actionType = XR_ACTION_TYPE_VECTOR2F_INPUT;
-        std::strcpy(action.actionName, "stick");
-        std::strcpy(action.localizedActionName, "Stick");
-        if (!checkXr(m_xr.createAction(desk_set, &action, &desk_stick), "xrCreateAction")) return false;
-        std::vector<XrActionSuggestedBinding> bindings;
-        for (const char* name : {"/user/hand/right/input/x/click", "/user/hand/right/input/y/click",
-             "/user/hand/right/input/a/click", "/user/hand/right/input/b/click",
-             "/user/hand/left/input/bumper/click", "/user/hand/right/input/bumper/click",
-             "/user/hand/right/input/menu/click", "/user/hand/left/input/view/click",
-             "/user/hand/left/input/thumbstick/click", "/user/hand/right/input/thumbstick/click"}) {
-            XrPath path;
-            if (!checkXr(m_xr.stringToPath(m_instance, name, &path), "xrStringToPath")) return false;
-            bindings.push_back({desk_button, path});
-        }
-        for (const char* hand : {"left", "right"}) for (int i = 0; i < 2; ++i) {
-            std::string name = std::string("/user/hand/") + hand + (i ? "/input/thumbstick" : "/input/trigger/value");
-            XrPath path;
-            if (!checkXr(m_xr.stringToPath(m_instance, name.c_str(), &path), "xrStringToPath")) return false;
-            bindings.push_back({i ? desk_stick : desk_trigger, path});
-        }
-        XrInteractionProfileSuggestedBinding suggest{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-        if (!checkXr(m_xr.stringToPath(m_instance, "/interaction_profiles/valve/frame_controller_valve", &suggest.interactionProfile), "Frame profile")) return false;
-        suggest.countSuggestedBindings = uint32_t(bindings.size());
-        suggest.suggestedBindings = bindings.data();
-        if (!checkXr(m_xr.suggestBindings(m_instance, &suggest), "Desk bindings")) return false;
-        XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
-        attach.countActionSets = 1;
-        attach.actionSets = &desk_set;
-        return checkXr(m_xr.attachActionSets(m_session, &attach), "Desk action set");
-    }
-    void checkDeskInput() {
-        if (!desk_guard || m_sessionState != XR_SESSION_STATE_FOCUSED) return;
-        XrActiveActionSet active{desk_set, XR_NULL_PATH};
-        XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
-        sync.countActiveActionSets = 1;
-        sync.activeActionSets = &active;
-        if (m_xr.syncActions(m_session, &sync) != XR_SUCCESS) return;
-        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
-        get.action = desk_button;
-        XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
-        bool input = m_xr.getActionStateBoolean(m_session, &get, &state) == XR_SUCCESS && state.isActive && state.currentState;
-        get.action = desk_trigger;
-        XrActionStateFloat trigger{XR_TYPE_ACTION_STATE_FLOAT};
-        if (m_xr.getActionStateFloat(m_session, &get, &trigger) == XR_SUCCESS)
-            input |= trigger.isActive && trigger.currentState > 0.3f;
-        get.action = desk_stick;
-        XrActionStateVector2f stick{XR_TYPE_ACTION_STATE_VECTOR2F};
-        if (m_xr.getActionStateVector2f(m_session, &get, &stick) == XR_SUCCESS)
-            input |= stick.isActive && (std::abs(stick.currentState.x) > 0.3f || std::abs(stick.currentState.y) > 0.3f);
-        if (input) {
-            std::fprintf(stderr, "[xr] desk check stopped: FOCUSED controller input; wait 20 minutes before retry\n");
-            stop_requested = true;
-        }
-    }
     bool session_stopping = false, inflight = false;
     void waiterMain() {
         std::unique_lock lock(mutex);
@@ -804,7 +760,15 @@ public:
             XrResult result = m_xr.pollEvent(m_instance, &event);
             if (result == XR_EVENT_UNAVAILABLE) break;
             if (!checkXr(result, "xrPollEvent")) { stop_requested = true; break; }
+            if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED)
+                ngb::vr::logInputBindings();
+            if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+                auto* change = reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event);
+                if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL)
+                    reference_change_time = change->changeTime;
+            }
             if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
+                ngb::vr::suspendInput();
                 stop_requested = true;
                 session_stopping = true;
                 std::lock_guard lock(mutex);
@@ -814,6 +778,7 @@ public:
             if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 auto* changed = reinterpret_cast<XrEventDataSessionStateChanged*>(&event);
                 m_sessionState = changed->state;
+                if (m_sessionState != XR_SESSION_STATE_FOCUSED) ngb::vr::suspendInput();
                 std::fprintf(stderr, "[xr] session state=%s\n", sessionStateName(m_sessionState));
                 if (m_sessionState == XR_SESSION_STATE_READY && !running && !exit_sent) {
                     XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
@@ -955,7 +920,6 @@ public:
     void service(ngb::vr::RenderEye callback, void* user) {
         if (!m_session || stopped) return;
         pollEvents();
-        checkDeskInput();
         if (const char* seconds = std::getenv("NGB_VR_SECONDS"))
             if (std::chrono::duration<double>(Clock::now() - started).count() >= std::atof(seconds)) stop_requested = true;
         if (const char* stop = std::getenv("NGB_VR_STOP_FILE"))
@@ -980,6 +944,8 @@ public:
             // A begin already in flight when STOPPING arrived still owns one end.
             if (beginFrame()) endFrame(nullptr);
         } else if (have && !failed) {
+            if (!ngb::vr::sampleInput(m_sessionState, m_currentTiming.predictedDisplayTimeNs, desk_guard, recenter_pending))
+                stop_requested = true;
             render = stop_requested ? nullptr : callback;
             render_user = user;
             auto start = Clock::now();
@@ -1053,9 +1019,10 @@ public:
             if (result != VK_SUCCESS) teardownFailed();
         }
         for (auto& eye : m_eyes) if (eye.swapchain) m_xr.destroySwapchain(eye.swapchain);
+        ngb::vr::suspendInput();
         if (m_localSpace) m_xr.destroySpace(m_localSpace);
         if (m_session && !checkXr(m_xr.destroySession(m_session), "xrDestroySession")) teardownFailed();
-        if (desk_set) m_xr.destroyActionSet(desk_set);
+        ngb::vr::destroyInput();
         m_session = XR_NULL_HANDLE;
         if (m_instance) m_xr.destroyInstance(m_instance);
         m_instance = XR_NULL_HANDLE;

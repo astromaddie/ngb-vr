@@ -44,6 +44,16 @@ static bool s_have_running;
 
 static volatile int s_want;              /* open at the next frame */
 static bool s_open;
+#ifdef NGB_VR
+/* Called on the renderer thread, which also owns the host overlay. Native
+ * menus use the same marker as the title's controller remapping. */
+int ngb_vr_menu_active(void)
+{
+    extern int ngb_menu_up_controls(void);
+    extern int ngb_quick_wanted(void);
+    return s_open || ngb_menu_up_controls() || ngb_quick_wanted();
+}
+#endif
 static NgbSettings s_cfg;
 static int s_sel;
 static bool s_quit_armed;
