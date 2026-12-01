@@ -105,7 +105,7 @@ tools/steam_frame/frame.sh probe-release
 
 The probe runs for 30 seconds by default. Its command line accepts `--seconds N` for 1 to 3600 seconds; the helper-created Steam shortcut uses the default. Right A on the Frame controller exits early. Startup requires the Frame controller profile extension and its right A click binding, and reports an error if either is missing. The run returns failure if it never begins an XR frame or doesn't finish `xrEndSession` cleanly.
 
-Its logs include the recommended and selected eye sizes, swapchain formats, offered and current refresh rate, every predicted display time and period, both located eye poses and asymmetric FOVs, and frame gaps inferred from predicted-time jumps. A frame gap isn't the compositor's own reprojection counter.
+Its logs include the recommended and selected eye sizes, swapchain formats, offered and current refresh rate, every predicted display time and period, both located eye poses and asymmetric FOVs, and frame gaps inferred from predicted-time jumps. A frame gap isn't the compositor's own reprojection counter. The probe writes stderr to `NGBFrameVRProbe.log` in its working directory; set `NGB_VR_PROBE_LOG` to choose another path.
 
 The pure bridge checks need no disc, headset, OpenXR SDK or Vulkan runtime:
 
@@ -115,4 +115,4 @@ cmake --build build/vr-host-checks
 ctest --test-dir build/vr-host-checks --output-on-failure
 ```
 
-On 2026-12-01 the host checks passed 1/1 and the AArch64 package passed ELF validation. Steam installed the probe as a separate title, app ID `2191671308`, but logged its process added and removed at 22:25:19 JST. The expected application journal had no probe lines, so I couldn't confirm an OpenXR session or measure the runtime eye and timing values. I stopped at that gate, and the Frame probe remains unverified.
+On 2026-12-01 the host checks passed 1/1 and the clean AArch64 package passed ELF validation. The final 30.02-second run used Steam title `NGBFrameVRProbe`, app ID `2191671308`, and presented 2153 frames. The runtime recommended 1728x1728 per eye and selected `VK_FORMAT_R8G8B8A8_SRGB` (43), with three swapchain images per eye. The refresh-rate extension reported 120 Hz, while predicted frame periods settled to 13.889 ms (72 Hz) after four startup frames. Those rates differed in this run. The predicted-time counter recorded five startup skips and none from frame 5 onward. OpenXR ended the session cleanly with `result=ok`. See [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md) for the measured poses, FOVs and log excerpt. No eye images were captured.

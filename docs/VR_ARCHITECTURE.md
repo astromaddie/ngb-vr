@@ -38,6 +38,8 @@ NGB_FRAME_ZIG=/path/to/zig-0.16/zig tools/steam_frame/build.sh --vr-probe
 
 Launch `NGBFrameVRProbe` through its Steam shortcut; it runs for 30 seconds by default. Its command line accepts `--seconds N` for 1 to 3600 seconds. Right A exits through the Frame controller profile. The probe requires `XR_VALVE_frame_controller_interaction` and an accepted right A click binding, and fails startup if either is missing. The runtime can start before the headset is focused, so the probe keeps polling session events until it can run frames.
 
+The Frame shortcut starts the binary with no log capture, so the probe sends its stderr to `NGBFrameVRProbe.log` in its working directory. Set `NGB_VR_PROBE_LOG` to use another path.
+
 The probe requires `XR_KHR_vulkan_enable2` for device and session setup, plus `XR_KHR_vulkan_enable` to enumerate the runtime's required Vulkan instance and device extensions. It creates the Vulkan instance, selects the runtime's physical device, creates the device and session, and binds that Vulkan device to OpenXR. It creates one color swapchain per eye at each view's recommended size, chooses a color-attachment format from the runtime list, and submits one opaque projection layer. It clears the left and right eyes to different colors. A small white marker is projected from a fixed point two meters forward in LOCAL space, so it moves across the eye images with head rotation and translation.
 
 Each XR frame follows this path:
@@ -58,9 +60,23 @@ Per-frame logs include predicted display time, period and derived rate, `shouldR
 
 ## Verification Record
 
-On 2026-12-01 I ran the host checks on commit `b86f57e`; CTest passed 1/1. The Frame package built for AArch64, passed the ELF checks, and carried clean source metadata. I compared the flat Frame compile database with the parent commit: both had 162 translation units, and the compiler arguments matched with `NGB_VR=OFF` after normalizing source/build paths and object output paths.
+On 2026-12-01 I ran the host checks on commit `b86f57e`; CTest passed 1/1. The AArch64 Frame package passed the ELF checks and carried clean source metadata. I compared the flat Frame compile database with the parent commit: both had 162 translation units, and the compiler arguments matched with `NGB_VR=OFF` after normalizing source/build paths and object output paths.
 
-I installed the package as its own Steam title, app ID `2191671308`. Steam logged its process added and removed at 22:25:19 JST. The expected application journal had no probe lines, so I couldn't confirm session creation or measure eye size, format, refresh, display timing, poses, FOVs, missed frames, or session shutdown. I stopped at that gate. No eye images were captured, and the Frame runtime result remains unverified.
+The first Steam launch exposed a packaging issue. The Frame toolchain disables build RPATHs, but the probe loads the OpenXR loader from its sibling `lib` directory with `dlopen`. I set `SKIP_BUILD_RPATH=FALSE` for the probe target; the package now carries `RUNPATH=$ORIGIN/lib`. I also added a file log because Steam didn't retain the probe's stderr in its journal.
+
+I ran the clean package from commit `c11e09b` as the separate Steam title with app ID `2191671308`. SteamVR/OpenXR 2.19.4 reported 1728x1728 recommended images for both eyes, a maximum of 8192x8192, three swapchain images per eye, and `VK_FORMAT_R8G8B8A8_SRGB` (43). `XR_FB_display_refresh_rate` offered and reported 120 Hz. After four startup frames, `xrWaitFrame` settled at 13.889 ms (72 Hz); the refresh-rate reading and predicted period don't match, so I recorded both.
+
+The run lasted 30.02 seconds and presented 2153 frames. Its session reached `FOCUSED` and ended through `STOPPING`, `IDLE` and `EXITING`. The predicted-time gap counter saw five skips during startup: two at frame 2 and three at frame 4. Frames 5 through 2153 had no further predicted-time skips. This counter doesn't report SteamVR compositor reprojection. A representative frame logged both eye poses and asymmetric FOVs:
+
+```text
+[probe] frame=100 predicted_ns=87703767419704 period_ms=13.889 rate_hz=72.00 shouldRender=1 status=presented layer=projection missed=0 total_missed=5 app_ms=13.831
+[probe] view=left pose_m=(-0.8068,-0.7788,-0.3527) quat_xyzw=(0.04228,0.26308,0.00869,0.96381) fov_deg=(L-58.88,R50.67,U49.51,D-60.05)
+[probe] view=right pose_m=(-0.7469,-0.7761,-0.3879) quat_xyzw=(0.04228,0.26308,0.00869,0.96381) fov_deg=(L-50.24,R59.15,U49.65,D-59.71)
+[probe] session end=clean state=EXITING
+[probe] result=ok session_started=1 session_ended=1 runtime_failed=0
+```
+
+No eye images were captured.
 
 ## Current Renderer Inventory
 
