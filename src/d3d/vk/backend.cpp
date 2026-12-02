@@ -906,6 +906,8 @@ private:
     uint8_t draw_eye_scene_coords_ = 0;
     uint32_t eye_submission_serial_ = 0;
     std::vector<std::shared_ptr<char>> eye_pins_[2];
+    const void* eye_pinned_[2] = {};   // the frame each slot's pins are for, and its present
+    uint32_t eye_pinned_present_[2] = {};
     void EyePresent(Target&);
     Image TransferToSwapchain(Image& src, const ngb::vr::EyeTarget& target);
     void ClearEyeTargets(float value);

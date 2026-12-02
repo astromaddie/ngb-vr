@@ -288,6 +288,7 @@ bool VulkanBackend::InitRetainedSubmission() {
 void VulkanBackend::DestroyRetainedSubmission() {
     Submit();
     for (auto& pins : eye_pins_) pins.clear();
+    eye_pinned_[0] = eye_pinned_[1] = nullptr;
     for (auto& r : graveyard_) {
         if (r.view) d_.vkDestroyImageView(dev_, r.view, nullptr);
         DestroyImage(r.img);
@@ -673,7 +674,11 @@ void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
     if (!eye_frame_ || !xr_pair_open_) eye_gpu_before_ = gpu_ns_;
     if (eye_frame_) xr_pair_open_ = true;
     eye_camera_cached_ = false;
-    if (eye_frame_) {
+    // A display frame's passes all replay one frame: its images are pinned
+    // once for the slot, not for each pass.
+    if (eye_frame_ && (eye_pinned_[slot_] != &frame || eye_pinned_present_[slot_] != frame.present)) {
+        eye_pinned_[slot_] = &frame;
+        eye_pinned_present_[slot_] = frame.present;
         auto& pins = eye_pins_[slot_];
         auto pin = [&](const Image& image) { if (image.lifetime) pins.push_back(image.lifetime); };
         for (const auto& draw : frame.draws) for (const auto& binding : draw.textures) pin(binding.image);
@@ -720,9 +725,13 @@ void VulkanBackend::RetainReplayBegin(RetainedFrame& handle) {
 void VulkanBackend::RetainReplayEnd() {
     const auto ending = std::chrono::steady_clock::now();
     auto& frame = *retained_replay_;
-    uint64_t camera_hash = 0;
-    for (const auto& draw : frame.draws) camera_hash = Hash(&draw.native, sizeof draw.native, camera_hash);
-    if (camera_hash != frame.camera_hash) ngb_renderer_fatal("Replay changed its retained native camera snapshot.");
+    // (checked once a display frame, after its last pass: hashing every
+    // draw's camera after each of three passes added up in heavy views)
+    if (!eye_frame_ || eye_target_->last) {
+        uint64_t camera_hash = 0;
+        for (const auto& draw : frame.draws) camera_hash = Hash(&draw.native, sizeof draw.native, camera_hash);
+        if (camera_hash != frame.camera_hash) ngb_renderer_fatal("Replay changed its retained native camera snapshot.");
+    }
     EndRendering();
     RetireRetainedHistory(*this);
     if (!eye_frame_ || eye_target_->last) EndFrame();
@@ -740,6 +749,7 @@ void VulkanBackend::RetainReplayEnd() {
         // Both eyes were submitted together. EndFrame waited the slot which is
         // about to be reused, so only that slot's immutable input leases end.
         eye_pins_[slot_].clear();
+        eye_pinned_[slot_] = nullptr;
         xr_pair_open_ = false;
         ++eye_submission_serial_;
         const uint64_t gpu = gpu_ns_ - eye_gpu_before_;
