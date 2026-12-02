@@ -7,7 +7,7 @@ the generated code in `src/recomp/gen/`, or shaders captured from the game.
 
 ## Reporting a bug
 
-Check the [known issues](README.md#known-issues) first, then open an issue with the **Bug report**
+Check the [known issues](docs/UPSTREAM_README.md#known-issues) first, then open an issue with the **Bug report**
 template. Include:
 
 - the version (or the commit, if you built it), your GPU and driver, and your settings (render
@@ -16,7 +16,7 @@ template. Include:
 - for a **graphics glitch**: press **F7** while it is on screen and attach the `ngb-trace-<n>` folder
   it writes to your home folder (`C:\Users\<you>` on Windows), zipped. It shows exactly what was drawn;
 - for a **crash, freeze or a problem starting**: the log. On Windows, macOS, and Linux started without a
-  terminal, that's `log.txt` beside the saves ([where things are kept](README.md#where-things-are-kept));
+  terminal, that's `log.txt` beside the saves ([where things are kept](docs/UPSTREAM_README.md#where-things-are-kept));
   on Linux started from a terminal, it's the terminal's output;
 - if it only happens in one place: a save from just before it (the zipped `TitleData` folder from the
   saves folder).
@@ -40,7 +40,7 @@ the same spot before and after helps most.
 
 Pull requests are welcome. A zip with a patch, attached to an issue, works too.
 
-- Build from source as described in the [README](README.md#building-from-source). [AGENTS.md](AGENTS.md)
+- Build from source as described in the [README](docs/UPSTREAM_README.md#building-from-source). [AGENTS.md](AGENTS.md)
   has the project layout, the debugging tools, and the rules for test runs: scratch copies of saves and
   settings, no sound, a headless window.
 - Keep a pull request to one fix or feature, and say in it how you tested it (GPU, settings, where in the
@@ -56,4 +56,4 @@ Pull requests are welcome. A zip with a patch, attached to an issue, works too.
   for example `Renderer: impact sparks keep their 16:9 thickness at 21:9 (#65)`.
 
 The project is licensed GPL-3.0-or-later, and contributions are accepted under the same license.
-Contributors are credited in the [README](README.md#contributors) and in the release notes.
+Contributors are credited in the [README](docs/UPSTREAM_README.md#contributors) and in the release notes.

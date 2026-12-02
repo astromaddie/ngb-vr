@@ -1,4 +1,6 @@
-![Ninja Gaiden Black Recompiled](docs/images/banner.png)
+This is the README of [gamboozino/ngbrecomp](https://github.com/gamboozino/ngbrecomp), the PC port this repo is built on, kept as it was. It describes the flat PC, Android and macOS builds. The front page of this repo is [../README.md](../README.md).
+
+![Ninja Gaiden Black Recompiled](images/banner.png)
 
 # Ninja Gaiden Black Recompiled
 
@@ -375,9 +377,9 @@ The zip is `build/macos-release/NinjaGaidenBlack-macos-arm64.zip`. Homebrew is n
 build; runtime libraries, including MoltenVK, are bundled. `NGB_MAC_PREFIX` overrides the build
 dependency prefix (default: `brew --prefix`).
 
-How it works, and the details of every feature: [docs/TECHNICAL.md](docs/TECHNICAL.md) and
-[docs/renderer.md](docs/renderer.md). How to contribute: [CONTRIBUTING.md](CONTRIBUTING.md); the layout, tools
-and test rules, also for coding agents: [AGENTS.md](AGENTS.md).
+How it works, and the details of every feature: [docs/TECHNICAL.md](TECHNICAL.md) and
+[docs/renderer.md](renderer.md). How to contribute: [CONTRIBUTING.md](../CONTRIBUTING.md); the layout, tools
+and test rules, also for coding agents: [AGENTS.md](../AGENTS.md).
 
 ## Support
 
@@ -437,7 +439,7 @@ Testing, saves and traces:
 - [matitone71](https://github.com/matitone71): the Steam Deck Game Mode log that found the launch
   problem (#11)
 
-To report a bug, test a build or send a change, see [CONTRIBUTING.md](CONTRIBUTING.md).
+To report a bug, test a build or send a change, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 *Ninja Gaiden* is a trademark of Koei Tecmo. This project is not affiliated with or endorsed by Koei
 Tecmo or Team Ninja.
@@ -446,6 +448,6 @@ Tecmo or Team Ninja.
 
 This project's code is free software: you can redistribute it and/or modify it under the terms of
 the GNU General Public License as published by the Free Software Foundation, either version 3 of the
-License, or (at your option) any later version (`GPL-3.0-or-later`; the text is in [LICENSE](LICENSE)).
+License, or (at your option) any later version (`GPL-3.0-or-later`; the text is in [LICENSE](../LICENSE)).
 Up to 0.9.24 it was GPL-2.0-or-later. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY.
-The parts it is built from keep their own licenses: see [THIRD_PARTY.md](THIRD_PARTY.md).
+The parts it is built from keep their own licenses: see [THIRD_PARTY.md](../THIRD_PARTY.md).
