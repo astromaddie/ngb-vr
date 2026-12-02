@@ -1,5 +1,16 @@
 #ifdef NGB_VR
 #include "vr/openxr_host.h"
+#include <chrono>
+// threaded.cpp: NGB_VR_HITCH_TRACE lines (test only).
+extern "C" void ngb_vr_trace(char kind, int64_t start, int64_t duration, long long a, long long b);
+static inline int64_t VrTraceNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// One wait or build, traced when it took over 0.2 ms: kind, which site, which eye context (0 game, 1 eye).
+struct VrTraceSpan {
+    char kind; long long site, eye; int64_t at = VrTraceNs();
+    ~VrTraceSpan() { const int64_t ns = VrTraceNs() - at; if (ns > 200'000) ngb_vr_trace(kind, at, ns, site, eye); }
+};
 #endif
 // The renderer on Vulkan (docs/renderer.md): the state the title handed Direct3D (gpu/state.h)
 // drawn with shaders gpu/shaders.cpp writes. Modelled on SCDA-XBERecomp's gpu/d3d12.cpp (see
@@ -1578,6 +1589,9 @@ void VulkanBackend::ReadQuality() {
 }
 
 void VulkanBackend::QueueSubmit(const VkSubmitInfo& si, VkFence fence) {
+#ifdef NGB_VR
+    VrTraceSpan span{'Q', 0, eye_frame_ != nullptr};
+#endif
     if (shared_) nv2a_vk_queue_lock();
 #ifdef NGB_VR
     const VkResult result = d_.vkQueueSubmit(queue_, 1, &si, fence);
@@ -1835,8 +1849,17 @@ void VulkanBackend::Submit() {
     auto sync_t0 = stats_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     d_.vkResetFences(dev_, 1, &fence_);
     SubmitWith(fence_);
+#ifdef NGB_VR
+    { VrTraceSpan span{'F', 1, eye_frame_ != nullptr};
+#endif
     d_.vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX);
+#ifdef NGB_VR
+    }
+#endif
     if (submitted_[slot_ ^ 1]) {
+#ifdef NGB_VR
+        VrTraceSpan span{'F', 2, eye_frame_ != nullptr};
+#endif
         d_.vkWaitForFences(dev_, 1, &fences_[slot_ ^ 1], VK_TRUE, UINT64_MAX);
         submitted_[slot_ ^ 1] = false;
         VisResults(slot_ ^ 1);
@@ -1915,6 +1938,9 @@ void VulkanBackend::EndFrame() {
     cmd_ = cmds_[slot_];
     fence_ = fences_[slot_];
     if (submitted_[slot_]) {
+#ifdef NGB_VR
+        VrTraceSpan span{'F', 3, eye_frame_ != nullptr};
+#endif
         d_.vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX);
         submitted_[slot_] = false;
         VisResults(slot_);
@@ -3690,6 +3716,9 @@ VkPipeline VulkanBackend::MakePipeline(const PipeKey& k, VkShaderModule vs, VkSh
         ci.pColorBlendState = &cbs;
         ci.pDynamicState = &dy;
         ci.layout = pipe_layout_;
+#ifdef NGB_VR
+        VrTraceSpan span{'P', 0, eye_frame_ != nullptr};
+#endif
         if (d_.vkCreateGraphicsPipelines(dev_, pcache_, 1, &ci, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     }
     return pipe;
@@ -3832,6 +3861,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         retained_draw_ = &retained_replay_->draws[retained_at_++];
         if (retained_draw_->extra && (retained_draw_->omission || !eye_frame_ || eye_frame_->diagnosticIdentity || extra_hidden_)) return;
         if (!retained_draw_->assembled) { st_.noasm++; return; }
+        // The HUD passes draw only the HUD and the panel and fade nothing from
+        // the tape: the rest is passed over before its bytes are restored.
+        if (eye_frame_ && (eye_target_->eye >= ngb::vr::kPanelEye || (hud_pass_ >= 0 && retained_draw_->layer != kLayerHud)))
+            return;
         retained_draw_->Restore(asm_);
         if (vertex_bytes_) {
             // Round 6: the stream read from the CPU-moved buffer takes the
@@ -5053,6 +5086,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         v[191] = {Bits(s.rs[kRsPointScaleA]), Bits(s.rs[kRsPointScaleB]), Bits(s.rs[kRsPointScaleC]), vh};
         vc = UploadReused(vc_reuse_, v.data(), sizeof(v), ringAlign_);
     } else {
+#ifdef NGB_VR
+        // The eyes' fixed function draws never read the vertex constants (only
+        // point sizes do, above): any upload of them this ring epoch binds.
+        if (retained_replay_ && eye_frame_ && !prog && vc_reuse_.epoch == ring_epoch_ && vc_reuse_.bytes.size() == sizeof(s.vsc))
+            vc = vc_reuse_.at;
+        else
+#endif
         vc = UploadReused(vc_reuse_, s.vsc.data(), sizeof(s.vsc), ringAlign_);
     }
 #ifdef NGB_VR
@@ -5121,21 +5161,60 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             legend.clear();
         }
     }
+#ifdef NGB_VR
+    // An eye's draw constants carry its own camera, so they never match the
+    // draw before: uploaded straight away, without the compare and the copy.
+    const bool eye_constants = retained_replay_ && eye_frame_;
+    VkDeviceSize dc = eye_constants ? Upload(&c, sizeof(c), ringAlign_) : UploadReused(dc_reuse_, &c, sizeof(c), ringAlign_);
+    const uint32_t dc_epoch = ring_epoch_;
+#else
     VkDeviceSize dc = UploadReused(dc_reuse_, &c, sizeof(c), ringAlign_);
+#endif
 
     // the vertices and indices
     VkDeviceSize voff[16];
+#ifdef NGB_VR
+    // Both eyes of a display frame record into one eye ring epoch: the right
+    // eye draws from the vertices and indices the left eye uploaded.
+    RetainedDraw* const shared_upload = retained_replay_ && eye_frame_ && retained_draw_ && !spark_quad &&
+        eye_target_->eye < 2 ? retained_draw_ : nullptr;
+    const bool shared_hit = shared_upload && shared_upload->eye_ring == ring_ && shared_upload->eye_epoch == ring_epoch_ &&
+        shared_upload->eye_slot == slot_;
+    if (shared_hit) for (uint32_t b = 0; b < a.buffer_count; b++) voff[b] = shared_upload->eye_voff[b];
+    else
+#endif
     for (uint32_t b = 0; b < a.buffer_count; b++) voff[b] = Upload(a.buffers[b].src, a.buffers[b].bytes, 16);
     VkDeviceSize ioff = 0;
     uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
+#ifdef NGB_VR
+    if (shared_hit) ioff = shared_upload->eye_ioff;
+    else
+#endif
     if (a.index_count) ioff = Upload(a.index_src, ibytes, 4);
+#ifdef NGB_VR
+    if (shared_upload && !shared_hit) {
+        shared_upload->eye_ring = ring_;
+        shared_upload->eye_epoch = ring_epoch_;
+        shared_upload->eye_slot = slot_;
+        for (uint32_t b = 0; b < a.buffer_count; b++) shared_upload->eye_voff[b] = voff[b];
+        shared_upload->eye_ioff = ioff;
+    }
+#endif
     // an upload since the constants (theirs included) started the ring over: what they lie in is written over,
     // so again (the two from copies: UploadReused keeps its own)
+#ifdef NGB_VR
+    if (vc_reuse_.epoch != ring_epoch_ || (eye_constants ? dc_epoch : dc_reuse_.epoch) != ring_epoch_) {
+        std::vector<uint8_t> vbytes = vc_reuse_.bytes;
+        vc = UploadReused(vc_reuse_, vbytes.data(), vbytes.size(), ringAlign_);
+        dc = eye_constants ? Upload(&c, sizeof(c), ringAlign_) : UploadReused(dc_reuse_, &c, sizeof(c), ringAlign_);
+    }
+#else
     if (vc_reuse_.epoch != ring_epoch_ || dc_reuse_.epoch != ring_epoch_) {
         std::vector<uint8_t> vbytes = vc_reuse_.bytes;
         vc = UploadReused(vc_reuse_, vbytes.data(), vbytes.size(), ringAlign_);
         dc = UploadReused(dc_reuse_, &c, sizeof(c), ringAlign_);
     }
+#endif
 
     // record: the uploads above may have submitted, so everything is set after them
     BeginRendering(rt, ds);
