@@ -53,7 +53,7 @@ The first one unpacks the disc into `game_files/` and writes `src/recomp/gen/`, 
 
 ## Installing and running
 
-Follow the Frame booking rules in the steam-frame-porting playbook (`references/sharing-frame.md`). `frame.sh` books the Frame, refuses if another title is running, copies the package to `/home/steamos/devkit-game/NGBFrame` and makes the shortcut if it isn't there yet:
+The Frame is shared between my projects, so I book it before an install. `frame.sh` books the Frame, refuses if another title is running, copies the package to `/home/steamos/devkit-game/NGBFrame` and makes the shortcut if it isn't there yet:
 
 ```sh
 export FRAME_SESSION=ngb-frame
@@ -249,7 +249,7 @@ With `NGB_VR=OFF` all 205 flat compile commands match `9726603`, and the preproc
 
 ### First Headset Test Fixes, 2026-12-02
 
-Three fixes from the first wear of the full VR build. The Quick Menu is on by default in the VR title now, so D-pad Up opens it. The flat title keeps it off unless chosen. Cutscenes no longer judder: the cinema is drawn every display frame and blends between game frames within a shot, never across a cut. Close-ups no longer pop out of the screen: the cinema's separation and convergence follow each shot's depth, read from a small grid of the game's own depth.
+Three fixes to the full VR build. The Quick Menu is on by default in the VR title now, so D-pad Up opens it. The flat title keeps it off unless chosen. Cutscenes no longer judder: the cinema is drawn every display frame and blends between game frames within a shot, never across a cut. Close-ups no longer pop out of the screen: the cinema's separation and convergence follow each shot's depth, read from a small grid of the game's own depth.
 
 In a boot-to-Chapter-1 run on a private test title, with the settings file copied from `NGBFrameVR`, D-pad Up in play opened the Quick Menu and its cards went on the panel. In the opening cutscene the camera repeated a step on 16.7% of steady display frames before (spread 0.448) and 1.4% after (0.022), and a capture between two frames shows nothing doubled or torn. Measured from the eye pictures, a close-up went from 4.08 degrees in front of the screen to 0.40, a long-lens shot from 4.69 degrees behind it to 1.00, and the wide waterfall shot stayed at +0.40 to +0.90. The Quick Menu capture shows its card over the dimmed world. Play held 59.4 to 59.7 game fps, 72 eye fps and a delay median of 27 ms on one path through the opening, as 437fb79 did; on the other path the 20 s after the cutscene dipped to 44 to 52 fps with blending on, which is still open. The details and what's still open are in [VR_ARCHITECTURE.md](VR_ARCHITECTURE.md#first-headset-test-fixes).
 

@@ -270,7 +270,7 @@ These are steady windows without readbacks. The combat run had 4 prediction gaps
 
 Identity eyes are byte-identical. Mean absolute difference from the resized canonical picture is 0.127641/255 in Chapter 1 and 0.129819/255 in combat, with maximum 1/255 in both. The check now includes programmable geometry. Chapter 1 has 2359 accepted stereo correspondences, all positive, with 0.173 px vertical RMS. Its near/far disparities are 18.453/5.905 px. Same-FOV repeats are identical; changed-FOV repeat p95 is 0.470/0.498 px. Combat stereo has 727 accepted correspondences, all with positive disparity, and 0.222 px vertical RMS after FOV rectification. Near floor disparity is 18.951 px against 9.558 px in the upper wall region. Same-FOV repeats are byte-identical. Alternating FOV changes of about 0.020 degrees give repeat p95 residuals of 0.614 px left and 0.676 px right, without a flip. Capture-only yaw and pitch move in the expected directions; no synthetic pose is submitted.
 
-The evidence is under the task scratch directory, `D:/code/ngb-vr/.claude/scratch/vr4/`: `chapter-final/cap/xr-102848583451686-{left,right}.png` for Chapter 1 and `verify/cap/xr-102437680238341-{left,right}.png` for combat. Each run keeps camera sidecars, image measurements, inventory and timing markers. The identity prefixes are `xr-102858639015739` and `xr-102447735805524`. `tools/vr/compare_captures.py` reproduces the picture checks. Its upper-region label says Distant Cliffs; that region is a dojo wall in the combat check.
+The captures are local and not in the repo: `chapter-final/cap/xr-102848583451686-{left,right}.png` for Chapter 1 and `verify/cap/xr-102437680238341-{left,right}.png` for combat. Each run keeps camera sidecars, image measurements, inventory and timing markers. The identity prefixes are `xr-102858639015739` and `xr-102447735805524`. `tools/vr/compare_captures.py` reproduces the picture checks. Its upper-region label says Distant Cliffs; that region is a dojo wall in the combat check.
 
 To repeat the source checks, configure and run `tools/vr` as above. The two host tests cover the bridge, the production shader translator and analyzer, scene-coordinate preservation, and homogeneous near-plane behavior. `ngb_vr_program_checks <inventory/*.txt>` feeds reached shader tokens back through the same analyzer. No game tokens belong in the test source.
 
@@ -325,7 +325,7 @@ In Chapter 1 every angle except looking down gains world. At yaw 90 and 135 a ho
 
 Repeated captures at each alternating fov (plus and minus 0.01 degrees) are pixel-identical in both scenes, with no period-two movement. Identity eyes match each other exactly and the canonical picture within 1/255 (mean 0.129383 in Chapter 1, 0.133369 in the dojo).
 
-The pictures are in `D:/code/ngb-vr/.claude/scratch/vr5/`: `r5-chapter/` and `r5-dojo/` (raw captures in `cap/`, `sequence.txt` naming each, audit files beside them) and side-by-side PNGs under `review/r5-chapter/` and `review/r5-dojo/`.
+The pictures are local and not in the repo: `r5-chapter/` and `r5-dojo/` (raw captures in `cap/`, `sequence.txt` naming each, audit files beside them) and side-by-side PNGs under `review/r5-chapter/` and `review/r5-dojo/`.
 
 ### Cost
 
@@ -541,7 +541,7 @@ The whole-picture difference is the 1728 to 720 resize of the identity eye; the 
 
 The layer costs about 0.2 ms GPU when it's redrawn, which is once per 60 Hz game frame. Round 5 measured 6.3 ms in the same Chapter 1 view. The game ran at 60 fps outside the capture readbacks.
 
-The runs are in `D:/code/ngb-vr/.claude/scratch/vr7/`: `r7-chapter/` and `r7-dojo/`, each with `cap/`, `review/`, `sequence.txt`, `bench.txt` and the run log. `r7-chapter-card/` is an earlier run that stopped on the Chapter 1 card, a whole 2D screen on the layer with no world.
+The runs are local and not in the repo: `r7-chapter/` and `r7-dojo/`, each with `cap/`, `review/`, `sequence.txt`, `bench.txt` and the run log. `r7-chapter-card/` is an earlier run that stopped on the Chapter 1 card, a whole 2D screen on the layer with no world.
 
 ### Still Open
 
@@ -573,7 +573,7 @@ Panel: the frame's canonical picture, kept at seal (720x480, exactly what the fl
 
 Movie: the same panel at the cinema's size, 3 m out and 3.6 m wide, so FMVs play at the game's own rate (each game frame's picture) and shape, black round them.
 
-Cinema: in-engine cutscenes go on a stereo cinema 3 m out and 3.6 m wide by default, as the playbook and the plan say. The reason that matters here: the game's cutscene cameras cut and pan every few seconds, and inside them those would be forced teleports and turns, and characters outside the cut camera aren't drawn. Each eye is the game's own camera and projection moved 32 mm to its side, shifted so whatever is 3 m from the camera sits on the screen (`makeCinemaEye`). The cutscene's 2D is drawn into the same picture at screen depth. The picture goes in the eye swapchains once per game frame and is submitted as its own projection layer over the black one; each view's pose is the screen's orientation at that eye's position and its FOV is the screen's corners from there (`screenLayerView`). `NGB_VR_CUTSCENES=immersive` keeps cutscenes in the world. Into the cinema at once, back to the world after 8 game frames without a cutscene.
+Cinema: in-engine cutscenes go on a stereo cinema 3 m out and 3.6 m wide by default, as my VR notes say. The reason that matters here: the game's cutscene cameras cut and pan every few seconds, and inside them those would be forced teleports and turns, and characters outside the cut camera aren't drawn. Each eye is the game's own camera and projection moved 32 mm to its side, shifted so whatever is 3 m from the camera sits on the screen (`makeCinemaEye`). The cutscene's 2D is drawn into the same picture at screen depth. The picture goes in the eye swapchains once per game frame and is submitted as its own projection layer over the black one; each view's pose is the screen's orientation at that eye's position and its FOV is the screen's corners from there (`screenLayerView`). `NGB_VR_CUTSCENES=immersive` keeps cutscenes in the world. Into the cinema at once, back to the world after 8 game frames without a cutscene.
 
 ### One Fade
 
@@ -587,7 +587,7 @@ Nothing in the eye context carries history from one retained frame to the next. 
 
 Two 262-second runs on a private test title went from boot through the boot movie, the title, the main menu, New Game, the prologue movie and its scrolling text, Chapter 1's opening cutscene and into play. Each capture writes both eye swapchains, the HUD and panel layers, the flat frame and `xr-<t>-layers.txt`, the exact layers submitted with their poses, sizes and FOVs. `tools/vr/composite_layers.py <cap>` ray-casts every eye pixel through those layers in submission order and writes `-seen-left/right.png` and a review sheet with the flat frame beside both eyes. Transitions are captured automatically at 0, 0.3 and 0.7 s (`NGB_VR_CAPTURE_TRANSITIONS=1`), plus every 6 s.
 
-Run 2, in `D:/code/ngb-vr/.claude/scratch/vr8/r8-run2/` (`review/` holds the sheets):
+Run 2 (the sheets are local):
 
 | Transition | First Frame | 0.3 s | 0.7 s |
 | --- | --- | --- | --- |
@@ -673,7 +673,7 @@ The 32-second launch of `NGBFrameVR9` accepted all 22 suggestions and logged the
 
 A separate 60-second run left the title idle until its attract demo supplied a world camera. View holds at 5..6.3 s and 45..46.3 s queued recentre. When the first native world frame established the head anchor, the XR host created the new LOCAL space and located both eyes again successfully. The session ended cleanly after 4094 frames. It recorded 26 prediction gaps around the transition into 3D; it isn't a steady performance sample. `device-recenter/logs/run.log` holds that evidence. To repeat it, use `NGB_FRAME_SECONDS=60` with five script rows at 0, 5, 6.3, 45 and 46.3 seconds: focus 1 throughout, button bits 800 only at 5 and 45, and all analog fields zero. Use live poses and the same desk guard.
 
-The evidence root is `D:/code/ngb-vr/.claude/scratch/vr9/`. `device-input/logs/run.log` contains the action and pad trace; `device-input/runtime-bindings.json` is Steam's saved binding file for test app 4117454775. `device-flat/logs/run.log` records a fresh private Steam launch entering the flat game without the desktop settings screen, reaching 60 fps. Steam had no connected Frame pair during that launch, so this does not establish physical flat-button delivery. The installed Steam client already routes Frame pairs through Steam Input, whose Gamepad template and virtual Xbox mapping cover the full pad. The installed flat title wasn't changed.
+The evidence is local. `device-input/logs/run.log` contains the action and pad trace; `device-input/runtime-bindings.json` is Steam's saved binding file for test app 4117454775. `device-flat/logs/run.log` records a fresh private Steam launch entering the flat game without the desktop settings screen, reaching 60 fps. Steam had no connected Frame pair during that launch, so this does not establish physical flat-button delivery. The installed Steam client already routes Frame pairs through Steam Input, whose Gamepad template and virtual Xbox mapping cover the full pad. The installed flat title wasn't changed.
 
 Recheck the saved production trace with:
 
@@ -764,7 +764,7 @@ The remaining Chapter 1 hitches are the same thing at a smaller size: in those s
 
 Updated 2026-12-02.
 
-The first wear of the full build found three things: D-pad Up didn't open the Quick Menu, cutscenes juddered, and some close-ups had far too much depth. Play itself is unchanged.
+Three things turned up in the full build: D-pad Up didn't open the Quick Menu, cutscenes juddered, and some close-ups had far too much depth. Play itself is unchanged.
 
 ### Quick Menu On
 
@@ -797,7 +797,7 @@ The cinema's eyes are the game camera moved half the separation to each side, wi
 
 At seal, a cinema frame copies a 48 by 32 grid of single texels from the game's own depth target into a small host buffer, in the canonical submission. The cinema eyes are the same camera a few centimetres over, so it's the depth they draw. The buffer is read once that submission's fence has signalled, which is normally before the frame is first shown (the presentation delay is about 27 ms). The depths are linearised with the frame's own projection; nothing drawn (a cleared 1.0) counts as infinitely far. `cinemaDepthFrom` takes the 2nd percentile as the nearest content, the median of the middle of the picture as the subject and the 98th percentile as the furthest.
 
-`cinemaStereoTarget` converges on the subject, but never further than the screen's 3 m, so wide shots keep round 8's look. Then it cuts the separation until the nearest content is at most 0.4 degrees in front of the screen and the furthest at most 1.0 degree behind it, measured at the viewer: the cinema is 3.6 m wide at 3 m, so a point at depth z sits at `atan(1.2 h f (1/C - 1/z))` with f the game's horizontal projection scale. The 1.0 degree is the usual comfort budget and stays under the 1.2 degrees where a 64 mm eye pair would start to diverge on a 3 m screen. The crossed budget is smaller because the cutscene's 2D is drawn at screen depth, and the playbook's rule is to keep the scene behind the screen or the 2D in front of the nearest content. Separation never goes over 32 mm.
+`cinemaStereoTarget` converges on the subject, but never further than the screen's 3 m, so wide shots keep round 8's look. Then it cuts the separation until the nearest content is at most 0.4 degrees in front of the screen and the furthest at most 1.0 degree behind it, measured at the viewer: the cinema is 3.6 m wide at 3 m, so a point at depth z sits at `atan(1.2 h f (1/C - 1/z))` with f the game's horizontal projection scale. The 1.0 degree is the usual comfort budget and stays under the 1.2 degrees where a 64 mm eye pair would start to diverge on a 3 m screen. The crossed budget is smaller because the cutscene's 2D is drawn at screen depth, and my rule is to keep the scene behind the screen or the 2D in front of the nearest content. Separation never goes over 32 mm.
 
 `CinemaStereo` changes it per display frame. Within a shot it eases toward the target with a 0.4 s time constant, but the separation is cut at once if the depth it has now would break a limit (a dolly in). A new shot snaps to its own depth; until that shot's depth is read it's flat (no separation). I didn't count how often that happened. `NGB_VR_CINEMA_ADAPT=0` keeps round 8's fixed stereo and `NGB_VR_CINEMA_FIXED_FILE` does that while the file exists. `NGB_VR_CINEMA_SEPARATION` is now the maximum.
 
