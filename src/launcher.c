@@ -159,7 +159,11 @@ void ngb_settings_load(NgbSettings *s)
     s->show_hud = 1;
     s->smooth_glow = 2;   /* Bloom On (#270): the game's bloom, steady at any render scale */
     s->talisman = 1;
+#ifdef NGB_VR
+    s->quick_menu_scale = 100;  /* the VR title: the quick menu on (D-pad Up); a headset has no quicker way */
+#else
     s->quick_menu_scale = 0;    /* the quick menu off unless chosen (Gameplay) */
+#endif
     s->touch_opacity = 100;     /* (the touch controls as 1.0.2 drew them) */
     s->touch_layout = 1;        /* Classic (#285) */
     s->touch_autohide = 0;      /* the touch controls always shown unless their hide button says (#285) */
@@ -172,6 +176,9 @@ void ngb_settings_load(NgbSettings *s)
     if (!f)
         return;
     s->width = s->height = 0;
+#ifdef NGB_VR
+    int vr_defaults = 0;   /* the VR title's own defaults the file was written under (1: the quick menu on) */
+#endif
     int defaults = 0;   /* the defaults the file was written under (0: before 0.9.40, 3: 0.9.40, 4: 0.9.44, 5: 0.9.52, 6: 0.9.81,
                          * 7: 1.0.3) */
     while (fgets(line, sizeof line, f)) {
@@ -252,6 +259,10 @@ void ngb_settings_load(NgbSettings *s)
             s->detail_under_load = atoi(val) != 0;
         } else if (!strcmp(key, "defaults")) {
             defaults = atoi(val);
+#ifdef NGB_VR
+        } else if (!strcmp(key, "vr_defaults")) {
+            vr_defaults = atoi(val);
+#endif
         } else if (!strcmp(key, "render_thread")) {
             s->render_thread = atoi(val) != 0;
         } else if (!strcmp(key, "intercept")) {
@@ -295,6 +306,14 @@ void ngb_settings_load(NgbSettings *s)
      * other written, chosen or not); its switch goes back */
     if (defaults < 7)
         s->touch_layout = 1;
+#ifdef NGB_VR
+    /* Every VR title file from before vr_defaults 1 has the flat default's quick menu off written in, chosen or
+     * not: on once. A 0 saved since then is a choice and stays. */
+    if (vr_defaults < 1 && s->quick_menu_scale == 0) {
+        s->quick_menu_scale = 100;
+        printf("Settings: the VR title's Quick Menu on (vr_defaults %d)\n", vr_defaults);
+    }
+#endif
     snap_size(s);
 }
 
@@ -315,6 +334,9 @@ void ngb_settings_save(const NgbSettings *s)
     }
     fprintf(f, "# Ninja Gaiden Black settings (the settings screen writes this file)\n");
     fprintf(f, "defaults = 7\n");
+#ifdef NGB_VR
+    fprintf(f, "vr_defaults = 1\n");
+#endif
     fprintf(f, "aspect = %s\n", ASPECT_NAMES[s->aspect]);
     fprintf(f, "window = %dx%d\n", s->width, s->height);
     fprintf(f, "fullscreen = %d\n", s->fullscreen);
