@@ -65,6 +65,7 @@ The grips aren't bound to anything.
 - The arcade Ninja Gaiden programs (`NinjaTrilogy`, `NinjaTomoe`) aren't in the Frame package yet.
 - The menu panel is always 16:9, so the game's 4:3 mode would need its shape.
 - There's no VR settings page. World scale and the other VR options are startup environment variables for now.
+- Turning your head fills in the world the game culled, but characters behind you, enemies included, still aren't drawn, because the game updates them in the same pass that queues them.
 - The bow crosshair layer needs a proper check in first person.
 - Heat and renderer hitches can still pull the frame rate down in long sessions. [docs/VR_ARCHITECTURE.md](docs/VR_ARCHITECTURE.md) has the numbers and what's left.
 
