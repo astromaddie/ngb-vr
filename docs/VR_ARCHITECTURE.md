@@ -415,7 +415,7 @@ The newer frame is shown as drawn, still with fresh head poses, when the pair cr
 
 ### Cadence
 
-Chapter 1, one run, the shown camera's step from one display frame to the next while Ryu walks and the camera turns. A step under a tenth of the local mean counts as a repeat. `cadence.py` in the scratch run directory repeats this.
+Chapter 1, one run, the shown camera's step from one display frame to the next while Ryu walks and the camera turns. A step under a tenth of the local mean counts as a repeat. `cadence.py` repeats this from the cadence log.
 
 | Chapter 1, 72 Hz | Interpolation off | On |
 | --- | --- | --- |
@@ -444,7 +444,7 @@ Updated 2026-12-02, same day. The first pass cost game frames and its delay was 
 
 `NGB_VR_INTERP_OFF_FILE` now switches the whole path off from the next frame, noting and matching included, so its A/B windows compare against round 8's renderer exactly. The renderer-thread work got cheaper. Both eyes share one set of lerps per display frame, and each draw only lerps the worlds it uses. Fixed-function draws no longer copy all 192 shader constants when noted. Vertex shader draws get match keys of their own, since they're never lerped, so `Match()` skips their constant comparisons. The CPU-moved meshes' bytes move into the frame rather than being copied, and their lerped buffers are reused. The delay now follows the 95th percentile of recent lateness instead of the worst, so a rare hitch repeats a frame rather than delaying every frame.
 
-Clean A/B runs in Chapter 1, no captures or other diagnostics, the same walk and turn pattern in alternating 15 s windows (`ab.py` in the scratch run directory):
+Clean A/B runs in Chapter 1, no captures or other diagnostics, the same walk and turn pattern in alternating 15 s windows (`ab.py` runs them):
 
 | Chapter 1 | First pass, on | First pass, off | Correction, on | Correction, off |
 | --- | --- | --- | --- | --- |
@@ -597,7 +597,7 @@ Run 2 (the sheets are local):
 | World to the cutscene cinema | Black | Fade 0.96 | Fade 0.44, the waterfall shot on the screen |
 | Cinema back to play | Black | Fade 0.84 | Play in stereo, the HUD on its layer |
 
-No transition shows a stale or half-faded picture. The flat game crossfades from the cutscene into play there; the headset is black through it. The world eyes in those captures look down at the desk the headset sits on, so the panel and cinema appear tilted in them, as they would to a wearer with their head tilted.
+No transition shows a stale or half-faded picture. The flat game crossfades from the cutscene into play there; the headset is black through it. The world eyes in those captures look down at the desk the headset sits on, so the panel and cinema appear tilted in them, as they would if you tilted your head.
 
 | Scene, run 2, 2-second windows without captures | Eye fps | Missed | GPU per submission |
 | --- | --- | --- | --- |
@@ -606,7 +606,7 @@ No transition shows a stale or half-faded picture. The flat game crossfades from
 | Cinema (4 s shot) | 71.39, 1 window | 1 | 7.17 ms for both cinema eyes, once per game frame |
 | World, Chapter 1 play | 72.0 steady; one load stall at entry (0.38) | 14 at the load | 7.1..7.4 ms both eyes and HUD |
 
-The panel and movie numbers include the copy of the flat frame. The capture runs kept a copy of every flat frame for the review sheets, which adds a little to the world number against round 7's 6.5 ms. Run 1 measured the same: panel 71.93 fps with 0 missed, movie 71.95 with 2.
+The panel and movie numbers include the copy of the flat frame. The capture runs kept a copy of every flat frame for the contact sheets, which adds a little to the world number against round 7's 6.5 ms. Run 1 measured the same: panel 71.93 fps with 0 missed, movie 71.95 with 2.
 
 ### Still Open
 
@@ -673,7 +673,7 @@ The 32-second launch of `NGBFrameVR9` accepted all 22 suggestions and logged the
 
 A separate 60-second run left the title idle until its attract demo supplied a world camera. View holds at 5..6.3 s and 45..46.3 s queued recentre. When the first native world frame established the head anchor, the XR host created the new LOCAL space and located both eyes again successfully. The session ended cleanly after 4094 frames. It recorded 26 prediction gaps around the transition into 3D; it isn't a steady performance sample. `device-recenter/logs/run.log` holds that evidence. To repeat it, use `NGB_FRAME_SECONDS=60` with five script rows at 0, 5, 6.3, 45 and 46.3 seconds: focus 1 throughout, button bits 800 only at 5 and 45, and all analog fields zero. Use live poses and the same desk guard.
 
-The evidence is local. `device-input/logs/run.log` contains the action and pad trace; `device-input/runtime-bindings.json` is Steam's saved binding file for test app 4117454775. `device-flat/logs/run.log` records a fresh private Steam launch entering the flat game without the desktop settings screen, reaching 60 fps. Steam had no connected Frame pair during that launch, so this does not establish physical flat-button delivery. The installed Steam client already routes Frame pairs through Steam Input, whose Gamepad template and virtual Xbox mapping cover the full pad. The installed flat title wasn't changed.
+The logs stay on my machine. `device-input/logs/run.log` contains the action and pad trace; `device-input/runtime-bindings.json` is Steam's saved binding file for test app 4117454775. `device-flat/logs/run.log` records a fresh private Steam launch entering the flat game without the desktop settings screen, reaching 60 fps. Steam had no connected Frame pair during that launch, so this does not establish physical flat-button delivery. The installed Steam client already routes Frame pairs through Steam Input, whose Gamepad template and virtual Xbox mapping cover the full pad. The installed flat title wasn't changed.
 
 Recheck the saved production trace with:
 
@@ -776,7 +776,7 @@ The real `NGBFrameVR` settings file has only three lines, none of them the Quick
 
 The cinema used to be drawn once per game frame from the newest retained frame and held in the swapchain in between. At 72 Hz that shows 60 Hz content with every sixth display frame repeated, and a 30 Hz stretch in a 2-2-1 pattern. Now the cinema goes through round 6's presentation clock like the world: it's drawn every display frame, from the shown camera part of the way between two retained frames, with the draws lerped as in play. A pair never blends across a cut: besides round 8's mark (camera turn over 0.35 or move over 1.5 units, or a scene change), each sealed frame carries a shot number that counts cuts, and a pair from two shots shows the newer frame as drawn. The cinema quad itself is placed once per scene and each eye's layer view is rebuilt from that frame's eye position every display frame, so the screen stays put; nothing there was adding judder.
 
-Two evidence runs went through the same opening cutscene with the same pad script: before with blending off and round 8's fixed stereo (`NGB_VR_INTERP_OFF_FILE`, `NGB_VR_CINEMA_ADAPT=0`), after with both on. A step under a tenth of the local mean counts as a repeat, as in round 6.
+Two runs went through the same opening cutscene with the same pad script: before with blending off and round 8's fixed stereo (`NGB_VR_INTERP_OFF_FILE`, `NGB_VR_CINEMA_ADAPT=0`), after with both on. A step under a tenth of the local mean counts as a repeat, as in round 6.
 
 | Opening cutscene, 72 Hz | Before | After |
 | --- | --- | --- |
@@ -789,7 +789,7 @@ Before, a sample window reads 0.65, 0.74, 0.83, 0.92, 1.0, 1.09, 0, 1.18, ...: a
 
 `NGB_VR_CAPTURE_SHOTS=1` captured both eyes 45 display frames into each shot. A close-up captured at fraction 0.315 between two frames shows Ryu's face, headband, sword and hands whole in both eyes, with no doubled edge or tear (`contact-sheet.png`, first row; the streaks are the game's own water). The wide waterfall shot captured at 0.674 is clean too.
 
-Drawing the cinema eyes every display frame costs what world eyes cost, now per display frame rather than per game frame; round 8 measured 7.17 ms for both cinema eyes. `NGB_VR_INTERP_OFF_FILE` turns the blending off for the cinema too. The cadence log has three more columns: the shot, the half separation and the convergence. `cine_cadence.py` in the scratch directory measures it.
+Drawing the cinema eyes every display frame costs what world eyes cost, now per display frame rather than per game frame; round 8 measured 7.17 ms for both cinema eyes. `NGB_VR_INTERP_OFF_FILE` turns the blending off for the cinema too. The cadence log has three more columns: the shot, the half separation and the convergence. `cine_cadence.py` measures it from that log.
 
 ### Cinema Depth
 
@@ -837,7 +837,7 @@ Chapter 1 play in the same run, between the second cutscene and the Quick Menu a
 
 The run missed 36 display frames in all: 4 at the load into Chapter 1, 3 around the second cutscene and 29 around the two capture readbacks at the end. The depth read happens only for cinema frames. The play windows here are shorter than the hitch round's 15 s windows and come from one run, so the p90 difference isn't separable from run to run variation yet.
 
-The same pad script takes one of two paths through the opening. In one the cutscene starts near game frame 8860 and a second short cutscene follows; in the other it starts near 7015 with no second one. The run above and a run of the 437fb79 package itself (`run-base1`) took the first path and both held 60 game fps in play. The evidence runs took the second. There the 20 s of play after the cutscene ran at 44 to 52 game fps with blending on (renderer lateness 25 to 33 ms median, the hitch round's pattern), and 53 to 62 with it off. Play doesn't go through any of the new code: the cinema blend, the depth read and the stereo fit only act on cinema frames. I don't have a 437fb79 run on the second path to show the dip is old, so it's open.
+The same pad script takes one of two paths through the opening. In one the cutscene starts near game frame 8860 and a second short cutscene follows; in the other it starts near 7015 with no second one. The run above and a run of the 437fb79 package itself (`run-base1`) took the first path and both held 60 game fps in play. The two runs after the change took the second. There the 20 s of play after the cutscene ran at 44 to 52 game fps with blending on (renderer lateness 25 to 33 ms median, the hitch round's pattern), and 53 to 62 with it off. Play doesn't go through any of the new code: the cinema blend, the depth read and the stereo fit only act on cinema frames. I don't have a 437fb79 run on the second path to show the dip is old, so it's open.
 
 ### Checks
 
