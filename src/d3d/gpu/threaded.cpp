@@ -783,11 +783,17 @@ private:
         auto& tape = *shown;
         vr_draw_at_ = 0;
         State saved = state_;
-        // The live headers wait in the replay's map while the tape's are
-        // assigned over the last replay's nodes (no allocation each eye).
+        // The live headers wait in the replay's map. That map keeps the tape's
+        // headers between replays: each replay's own changes are undone after
+        // it, so only a new tape is copied in (3 targets a display frame).
         std::swap(headers_, vr_replay_headers_);
         state_ = tape.state;
-        headers_ = tape.headers;
+        if (vr_headers_tape_ != &tape || vr_headers_frame_ != tape.frame) {
+            headers_ = tape.headers;
+            vr_headers_tape_ = &tape;
+            vr_headers_frame_ = tape.frame;
+        }
+        vr_header_undo_.clear();
         retained_replaying_ = true;
         const auto start = std::chrono::steady_clock::now();
         inner_->RetainReplayBegin(*tape.resources);
@@ -805,6 +811,11 @@ private:
                 std::chrono::duration<double,std::milli>(ended-drawn).count(), tape.batches.size());
         }
         retained_replaying_ = false;
+        for (auto u = vr_header_undo_.rbegin(); u != vr_header_undo_.rend(); ++u) {
+            if (u->had) headers_[u->addr] = u->was;
+            else headers_.erase(u->addr);
+        }
+        vr_header_undo_.clear();
         state_ = std::move(saved);
         std::swap(headers_, vr_replay_headers_);
         // The backend restores its entire suspended frame context, including Peek.
@@ -1253,7 +1264,9 @@ private:
         if (vr_lerps_.size() < y.draws.size()) vr_lerps_.resize(y.draws.size());
         VrLerped& l = vr_lerps_[i];
         const uint64_t key = VrLerpKey() | 1;
-        const int64_t started = l.key != key ? VrNowNs() : 0;
+        // (timed on one display frame in 16: reading the clock twice a draw
+        // was 2.7% of the renderer thread in a heavy view)
+        const int64_t started = l.key != key && (vr_pick_serial_ & 15) == 0 ? VrNowNs() : 0;
         if (l.key != key) {
             l.key = key;
             auto lerp = [t](float a, float b) { return a == b ? b : a + (b - a) * t; };
@@ -1307,7 +1320,7 @@ private:
                 vertices = true;
             }
         }
-        if (started) vr_replay_ns_ += uint64_t(VrNowNs() - started);
+        if (started) vr_replay_ns_ += 16 * uint64_t(VrNowNs() - started);
         inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
         if (vertices) inner_->RetainVertices(nullptr, nullptr, 0);
         for (size_t k = 0; k < 4; k++) state_.transforms[256 + k] = now.w[k];
@@ -1484,6 +1497,19 @@ private:
     double vr_late_split_[3][3] = {};
     int64_t vr_trace_usage_at_ = 0;
     std::unordered_map<uint32_t, HeaderCopy> vr_replay_headers_;
+    // A header as it was before a replay changed it (had: it was there).
+    struct VrHeaderUndo {
+        uint32_t addr;
+        bool had;
+        HeaderCopy was;
+    };
+    std::vector<VrHeaderUndo> vr_header_undo_;
+    const RetainedTape* vr_headers_tape_ = nullptr;   // the tape vr_replay_headers_ holds the headers of
+    uint32_t vr_headers_frame_ = 0;
+    void VrHeaderChanging(uint32_t addr) {
+        const auto it = headers_.find(addr);
+        vr_header_undo_.push_back(it != headers_.end() ? VrHeaderUndo{addr, true, it->second} : VrHeaderUndo{addr, false, {}});
+    }
 #endif
 
     void Run() {
@@ -2992,6 +3018,10 @@ private:
         if (retain_ && !retained_replaying_) BeginRetained();
 #endif
         for (const Cmd& c : b.cmds) Execute(b, c);
+#ifdef NGB_VR
+        if (retained_replaying_)
+            for (uint32_t a : hosted_) VrHeaderChanging(a);
+#endif
         for (uint32_t a : hosted_) headers_[a].host = nullptr;   // (its bytes go with the batch)
         hosted_.clear();
     }
@@ -3015,6 +3045,9 @@ private:
                 for (uint32_t i = 0; i < c.size; i++) {
                     HeaderSend h;
                     std::memcpy(&h, data + i * sizeof h, sizeof h);
+#ifdef NGB_VR
+                    if (retained_replaying_) VrHeaderChanging(h.addr);
+#endif
                     HeaderCopy& to = headers_[h.addr];
                     std::memcpy(to.w, h.w, sizeof to.w);
                     to.host = h.data >= 0 ? b.bytes.data() + h.data : nullptr;

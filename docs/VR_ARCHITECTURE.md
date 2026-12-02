@@ -760,6 +760,49 @@ The dojo fight with `NGB_CHEATS=1000` (round 7's script, 42 s of combat): the ga
 
 The remaining Chapter 1 hitches are the same thing at a smaller size: in those spans the renderer thread is still 92% busy, eye replays (now about 4.9 ms a display frame) on top of the game's batches. The driver's command recording and the per-draw state work are the rest of the eye cost; cutting that further means drawing both eyes in one pass (multiview) or reusing recorded eye commands across display frames, which is a bigger renderer change. Heat matters too: a fourth run back to back reached 86.4 C on the GPU and was stopped by the run script, and before it stopped the fence waits had grown and the game was down to 55 fps.
 
+### After the Opening Cutscene
+
+Updated 2026-12-02.
+
+The cinema round saw the same pad script take one of two paths through the opening, and on one of them play after the cutscene ran 44 to 52 fps. The path is picked by the Start press at 58 s, which lands in the New Game prologue movie (`ninja_gaiden.sfd`). Sometimes it ends the movie (it ended at game frame 2313 in the slow runs) and sometimes the movie plays out to frame 4225, which moves everything after it by about 31 s. I didn't find why the same press is taken one time and not the other. Two more Start presses at 62 and 64 s make the skip happen every time, and all three runs with them took the slow path.
+
+The slow stretch is a place, not the path. Chapter 1 starts in its heaviest view: the native camera there sees 228k vertices against about 177k further on, and the hitch round's own trace shows the same count at that spot. On the fast path the script walks away within a second of the cutscene ending; on the slow one Ryu stands there for 20 s. It's the hitch round's problem again: the renderer thread runs out of time. Over the 30 s after the cutscene it was 93% busy in the late frames' spans, 362 ms a second in the game's batches and 536 in display frames (7.7 ms each, against 4.8 in steady Chapter 1 play). Fence waits were 3.5 ms a second, pipeline builds none, idle 1.2. Of the 1058 frames sealed over 20 ms late, 982 spent most of their wait behind display frames and 76 behind batches.
+
+A `perf` profile of the renderer thread over that stretch put 54% in the eye and HUD replays and 36.5% in the game's batches. Some of the replay work was repeated for each of the three passes a display frame makes over the same retained frame (two eyes and the HUD):
+
+- copying the whole header map in, 3.5%
+- pinning every draw's textures
+- the check that the replay didn't change the retained camera, which hashed every draw's camera after each pass
+- reading the clock twice a lerped draw for the lerp timing stat, 2.7%
+
+Now the replay map keeps the tape's headers between passes and each pass undoes its own header changes, so only a new tape is copied in. The textures are pinned once a slot, the camera check runs after a display frame's last pass, and the lerps are timed on one display frame in 16. It's all VR only: with `NGB_VR=OFF` the flat build's 205 compile commands and the preprocessed `backend.cpp`, `threaded.cpp`, `shaders.cpp`, `texture.cpp`, `hle.cpp`, `launcher.c`, `cutscene_skip.c` and `pc_menu.c` are byte-identical to `a352e8b`.
+
+| 30 s after the cutscene, slow path | Before | After |
+| --- | --- | --- |
+| Display frame service, median | 7.68 ms | 6.97 ms |
+| Left eye, right eye, HUD, median | 4.01, 2.35, 1.19 ms | 3.59, 2.17, 0.95 ms |
+| Renderer thread: display frames | 536 ms a second | 476 ms a second |
+| Renderer thread: game batches | 362 ms a second | 362 ms a second |
+| Frames sealed over 20 ms late | 1058 (982 behind display frames) | 299 (279) |
+| Renderer lateness, median and p90 | 21.9, 32.4 ms | 9.5, 23.2 ms |
+| Guest waiting on the renderer | 343 ms a second | 110 ms a second |
+
+Game fps per 5 s over those 30 s:
+
+| Run | 0-5 | 5-10 | 10-15 | 15-20 | 20-25 | 25-30 | Half-seconds under 59 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Before, blending on | 56.4 | 53.9 | 54.8 | 53.4 | 59.8 | 59.6 | 41 of 60 |
+| Before, blending on, with `perf` | 55.9 | 51.9 | 47.5 | 52.1 | 57.8 | 55.0 | 46 of 60 |
+| Before, blending off (cinema round, `run-before3`) | 59.3 | 57.6 | 59.9 | 59.2 | 60.0 | 60.0 | 15 of 60 |
+| Header map and clock only | 53.1 | 55.5 | 59.3 | 57.3 | 60.1 | 60.1 | 24 of 60 |
+| After, blending on | 59.2 | 59.8 | 59.3 | 60.0 | 59.9 | 59.8 | 12 of 60 |
+
+Eyes held 72.00 fps with one missed display frame in each run. The cutscene before it is unchanged: 0.5% of moving and 0.3% of turning cinema frames repeated a step after, 1.0% and 1.2% before, step spread 0.019 and 0.027.
+
+The delay isn't back to normal there yet. Over the same 30 s, world display frames had a delay median of 57.7 ms and p90 64.9 before, 49.0 and 54.9 after; by 5 s windows after the change it read 53.7, 51.3, 48.3, 50.6, 47.7 and then 28.9 once Ryu walks off. The presentation clock keeps its lead while the renderer is still late now and then (p90 23 ms), and it takes several seconds to come back down. I didn't get a flat run or an after run with blending off on this path: the headset was booked for the rest of the time.
+
+What's left is the eye replays' own size in that view. The biggest pieces in the profile are the left eye copying every vertex and index into the ring each display frame (6.6% of the thread), the driver's recording (about 8%) and zeroing the 2.8 KB of draw constants per draw (4%). The first goes away if the retained frame's vertices are captured straight into GPU memory that lives as long as the tape, so eyes bind them instead of copying; that changes how `RetainedDraw` captures and owns its buffers.
+
 ## First Headset Test Fixes
 
 Updated 2026-12-02.
