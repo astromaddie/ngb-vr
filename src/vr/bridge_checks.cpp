@@ -448,6 +448,56 @@ namespace
         const auto ln = ndc(eyes[0], {-2, -3, -3}), rn = ndc(eyes[1], {-2, -3, -3});
         check(ln[0] > rn[0], "nearer things come out in front of it");
         check(!ngb::vr::makeCinemaEye(native, 2, 0.032f, 3.0f, eyes[0]), "only two eyes");
+
+        // 2026-12-02: the stereo follows each shot's depth.
+        ngb::vr::CinemaStereoLimits limits;
+        const float focal = 1.2f, inf = std::numeric_limits<float>::infinity();
+        // The disparity formula agrees with the eyes' own pictures: a point 30
+        // units out, seen from 3 m away on a 3.6 m screen.
+        const float measured = std::atan(0.5f * (rf[0] - lf[0]) * 3.6f / 3.0f) * 57.29578f;
+        check(near(ngb::vr::cinemaDisparityDegrees(0.032f, 3.0f, 30.0f, focal, limits), measured, 1e-3f),
+              "the disparity at the viewer matches the cinema eyes");
+        std::vector<float> depths;
+        std::vector<uint8_t> middle;
+        auto shot = [&](float nearest, float subject, float furthest, bool sky) {
+            depths.clear(); middle.clear();
+            for (int i = 0; i < 10; ++i) { depths.push_back(nearest); middle.push_back(0); }
+            for (int i = 0; i < 80; ++i) { depths.push_back(nearest + (furthest - nearest) * float(i) / 79.0f); middle.push_back(0); }
+            for (int i = 0; i < 10; ++i) { depths.push_back(furthest); middle.push_back(0); }
+            for (int i = 0; i < 100; ++i) { depths.push_back(subject); middle.push_back(1); }
+            for (int i = 0; i < (sky ? 20 : 0); ++i) { depths.push_back(inf); middle.push_back(0); }
+            depths.push_back(-1); middle.push_back(1);   // behind the camera: never a sample
+            return ngb::vr::cinemaDepthFrom(depths.data(), middle.data(), depths.size());
+        };
+        // A close-up: a face 0.6 units out, a shoulder at 0.45, a wall at 4.
+        const auto close = shot(0.45f, 0.6f, 4.0f, false);
+        check(close.valid && near(close.subjectUnits, 0.6f) && near(close.nearUnits, 0.45f) && near(close.farUnits, 4.0f) &&
+              !close.farIsSky, "a close-up's depth: the face is the subject");
+        float h = 0, c = 0;
+        check(ngb::vr::cinemaStereoTarget(close, focal, limits, h, c), "a close-up has stereo");
+        check(near(c, 0.6f) && h < 0.032f && h > 0.002f, "the face sits on the screen with less separation");
+        check(ngb::vr::cinemaDisparityDegrees(h, c, close.nearUnits, focal, limits) >= -0.4001f &&
+              ngb::vr::cinemaDisparityDegrees(h, c, close.farUnits, focal, limits) <= 1.0001f,
+              "the close-up stays inside the limits");
+        check(ngb::vr::cinemaDisparityDegrees(0.032f, 3.0f, close.nearUnits, focal, limits) < -3.0f,
+              "round 8's fixed stereo put that shoulder over 3 degrees in front");
+        // A wide shot with sky converges at the screen's 3 m, as round 8 did.
+        const auto wide = shot(6.0f, 20.0f, 80.0f, true);
+        check(wide.farIsSky && ngb::vr::cinemaStereoTarget(wide, focal, limits, h, c) && near(c, 3.0f) && near(h, 0.032f),
+              "a wide shot keeps the full separation behind the screen");
+        // Shots: snap at a cut (flat until the depth is read), ease within one.
+        ngb::vr::CinemaStereo stereo;
+        stereo.update(7, nullptr, focal, limits, 0.0139f);
+        check(stereo.half == 0, "a new shot is flat until its depth is read");
+        stereo.update(7, &wide, focal, limits, 0.0139f);
+        check(near(stereo.half, 0.032f) && near(stereo.convergence(), 3.0f, 1e-3f), "then it snaps to its own depth");
+        stereo.update(7, &close, focal, limits, 0.0139f);
+        check(stereo.convergence() < 2.9f && stereo.convergence() > 2.0f, "within a shot it eases");
+        check(ngb::vr::cinemaDisparityDegrees(stereo.half, stereo.convergence(), close.nearUnits, focal, limits) >= -0.4001f &&
+              ngb::vr::cinemaDisparityDegrees(stereo.half, stereo.convergence(), close.farUnits, focal, limits) <= 1.0001f,
+              "easing never holds more depth than the limits allow now");
+        stereo.update(8, &close, focal, limits, 0.0139f);
+        check(near(stereo.convergence(), 0.6f, 1e-3f), "a cut snaps to the new shot's depth");
     }
 }
 

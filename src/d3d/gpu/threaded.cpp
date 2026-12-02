@@ -66,6 +66,7 @@ static void VrTraceUsage(char kind, int64_t& last) {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -1079,7 +1080,7 @@ private:
             if (!ready) why = "matching", ++vr_counts_[3];
             else if (y.pair->prev_frame != x.frame) why = "unpaired", ++vr_counts_[4];
             else if (ry.cut || !ry.world || !rx.world || ry.present_as != rx.present_as ||
-                     ry.present_as == kPresentCinema) why = "cut-or-scene", ++vr_counts_[5];
+                     ry.shot != rx.shot) why = "cut-or-scene", ++vr_counts_[5];
             else if (!y.pair->pair_ok) why = "unmatched", ++vr_counts_[6];
             else {
                 why = "blend";
@@ -1099,6 +1100,7 @@ private:
             LerpMatrix(rx.camera_view, ry.camera_view, vr_t_, 2, vr_camera_.view);
             LerpMatrix(rx.camera_projection, ry.camera_projection, vr_t_, 0, vr_camera_.projection);
         }
+        VrCinemaStereo(timing);
         static FILE* cadence = [] {
             const char* path = std::getenv("NGB_VR_CADENCE_LOG");
             return path ? std::fopen(path, "w") : nullptr;
@@ -1111,10 +1113,11 @@ private:
                 pos[i] = -(v[12] * v[size_t(i * 4)] + v[13] * v[size_t(i * 4 + 1)] + v[14] * v[size_t(i * 4 + 2)]);
                 fwd[i] = v[size_t(i * 4 + 2)];
             }
-            std::fprintf(cadence, "%lld %lld %lld %u %u %u %.4f %s %d %d %.5f %.5f %.5f %.6f %.6f %.6f\n",
+            std::fprintf(cadence, "%lld %lld %lld %u %u %u %.4f %s %d %d %.5f %.5f %.5f %.6f %.6f %.6f %u %.5f %.4f\n",
                 (long long)timing.predictedDisplayTimeNs, (long long)sample, (long long)vr_clock_.delayNs,
                 retained_complete_->frame, vr_shown_->frame, vr_from_ ? vr_from_->frame : 0u, vr_t_, why,
-                int(ry.present_as), int(ry.world), pos[0], pos[1], pos[2], fwd[0], fwd[1], fwd[2]);
+                int(ry.present_as), int(ry.world), pos[0], pos[1], pos[2], fwd[0], fwd[1], fwd[2],
+                ry.shot, vr_cinema_half_, vr_cinema_convergence_);
             static unsigned lines = 0;
             if (++lines % 72 == 0) std::fflush(cadence);
         }
@@ -1153,6 +1156,75 @@ private:
             }
         }
         vr_pick_ns_ += VrNowNs() - pick_started;
+    }
+    // 2026-12-02. The cinema's separation and convergence for this display
+    // frame, from the shown frame's depth (read at its seal). A new shot snaps,
+    // flat until its depth is back; within a shot it eases. NGB_VR_CINEMA_ADAPT=0
+    // keeps round 8's fixed 32 mm converged at the screen's distance, and
+    // NGB_VR_CINEMA_FIXED_FILE does that while the file exists (A/B runs).
+    void VrCinemaStereo(const ngb::vr::FrameTiming& timing) {
+        static const float scale = [] {
+            const char* v = std::getenv("NGB_VR_WORLD_SCALE");
+            return v ? std::clamp(float(std::atof(v)), 0.01f, 10000.0f) : 1.0f;
+        }();
+        static const float separation = [] {
+            const char* v = std::getenv("NGB_VR_CINEMA_SEPARATION");
+            return v ? std::clamp(float(std::atof(v)), 0.0f, 0.2f) : 0.064f;
+        }();
+        static const float distance = [] {
+            const char* v = std::getenv("NGB_VR_CINEMA_DISTANCE");
+            return v ? std::clamp(float(std::atof(v)), 1.0f, 20.0f) : 3.0f;
+        }();
+        static const float width = [] {
+            const char* v = std::getenv("NGB_VR_CINEMA_WIDTH");
+            return v ? std::clamp(float(std::atof(v)), 0.5f, 20.0f) : 3.6f;
+        }();
+        static const bool adapt = [] { const char* v = std::getenv("NGB_VR_CINEMA_ADAPT"); return !(v && !std::strcmp(v, "0")); }();
+        static const char* fixed_file = std::getenv("NGB_VR_CINEMA_FIXED_FILE");
+        const auto& ry = *vr_shown_->resources;
+        ngb::vr::CinemaStereoLimits limits;
+        limits.screenWidthMeters = width;
+        limits.screenDistanceMeters = distance;
+        limits.maxHalfUnits = 0.5f * separation * scale;
+        limits.farConvergenceUnits = distance * scale;
+        const float focal = std::abs(ry.camera_projection[0]);
+        ngb::vr::CinemaDepth depth;
+        const bool cinema = ry.present_as == kPresentCinema;
+        const bool have = cinema && inner_->RetainCinemaDepth(*vr_shown_->resources, depth);
+        if (cinema)
+            vr_cinema_.update(ry.shot, have ? &depth : nullptr, focal, limits, float(timing.predictedDisplayPeriodNs) * 1e-9f);
+        const bool fixed = !adapt || (fixed_file && access(fixed_file, F_OK) == 0);
+        vr_cinema_half_ = fixed ? limits.maxHalfUnits : vr_cinema_.half;
+        vr_cinema_convergence_ = fixed ? limits.farConvergenceUnits : vr_cinema_.convergence();
+        inner_->RetainCinemaStereo(vr_cinema_half_, vr_cinema_convergence_);
+        // NGB_VR_CAPTURE_SHOTS=1 (test only): one capture 45 display frames into
+        // each cinema shot, so runs with and without adaptation compare the same shots.
+        static const bool capture_shots = std::getenv("NGB_VR_CAPTURE_SHOTS") != nullptr;
+        static const char* capture_trigger = std::getenv("NGB_VR_CAPTURE_TRIGGER");
+        static uint32_t capture_shot = 0xFFFFFFFFu, capture_frames = 0;
+        if (cinema && capture_shots && capture_trigger) {
+            if (capture_shot != ry.shot) { capture_shot = ry.shot; capture_frames = 0; }
+            if (++capture_frames == 45) if (FILE* f = std::fopen(capture_trigger, "w")) std::fclose(f);
+        }
+        static uint32_t told_shot = 0xFFFFFFFFu;
+        static auto since = std::chrono::steady_clock::now();
+        if (cinema && have && (told_shot != ry.shot || std::chrono::steady_clock::now() - since >= std::chrono::seconds(1))) {
+            told_shot = ry.shot;
+            since = std::chrono::steady_clock::now();
+            // What the nearest and furthest content measure at the viewer, now
+            // and with round 8's fixed stereo, from the same depth.
+            auto deg = [&](float h, float c, float z) { return ngb::vr::cinemaDisparityDegrees(h, c, z, focal, limits); };
+            const float far = depth.farIsSky ? std::numeric_limits<float>::infinity() : depth.farUnits;
+            std::fprintf(stderr, "[xr-cinema] frame=%u shot=%u near=%.3f subject=%.3f far=%.3f%s half_mm=%.2f convergence=%.3f "
+                         "near_deg=%.3f subject_deg=%.3f far_deg=%.3f fixed_near_deg=%.3f fixed_far_deg=%.3f fixed=%d\n",
+                         vr_shown_->frame, ry.shot, depth.nearUnits, depth.subjectUnits, depth.farUnits, depth.farIsSky ? "+sky" : "",
+                         vr_cinema_half_ * 1000 / scale, vr_cinema_convergence_,
+                         deg(vr_cinema_half_, vr_cinema_convergence_, depth.nearUnits),
+                         deg(vr_cinema_half_, vr_cinema_convergence_, depth.subjectUnits),
+                         deg(vr_cinema_half_, vr_cinema_convergence_, far),
+                         deg(limits.maxHalfUnits, limits.farConvergenceUnits, depth.nearUnits),
+                         deg(limits.maxHalfUnits, limits.farConvergenceUnits, far), int(fixed));
+        }
     }
     // Round 6. A draw of the shown frame, part of the way from its pair in the
     // older frame: worlds, texture scrolls, the texture factor and a CPU-moved
@@ -1302,7 +1374,8 @@ private:
             } else {
                 // Round 6: the eyes of the world are drawn from the shown camera,
                 // and their draws part of the way when a pair is shown.
-                const bool world = target.eye < 2 && frame.presentation != kPresentCinema;
+                // The cinema's eyes too (2026-12-02): within a shot it blends like the world.
+                const bool world = target.eye < 2;
                 recorder.inner_->RetainShowCamera(world && recorder.vr_from_ ? &recorder.vr_camera_ : nullptr);
                 recorder.vr_blend_ = world && recorder.vr_from_;
                 if (frame.diagnosticCapture && target.eye == 0)
@@ -1375,6 +1448,9 @@ private:
     float vr_t_ = 1;
     ngb::vr::NativeCamera vr_camera_;
     bool vr_blend_ = false;
+    // 2026-12-02: the cinema's stereo, following each shot's depth.
+    ngb::vr::CinemaStereo vr_cinema_;
+    float vr_cinema_half_ = 0, vr_cinema_convergence_ = 0;
     size_t vr_draw_at_ = 0;
     uint32_t vr_prev_frame_ = 0;
     uint64_t vr_counts_[8] = {};

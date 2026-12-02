@@ -6,7 +6,7 @@
 
 #include "gpu/state.h"
 #ifdef NGB_VR
-namespace ngb::vr { struct FrameContext; struct EyeTarget; struct NativeCamera; }
+namespace ngb::vr { struct FrameContext; struct EyeTarget; struct NativeCamera; struct CinemaDepth; }
 #endif
 
 namespace gpu {
@@ -62,6 +62,7 @@ struct RetainedFrame {
     int8_t camera_record = -1;
     bool world = false;          // it has the main world camera
     bool cut = false;            // its main camera isn't a continuation of the frame before's
+    uint32_t shot = 0;           // counts cuts: frames of one shot share it
     // The game's own full-screen fade over a world frame, shared by every layer:
     // black or white and its coverage (0 none). Not drawn in the eyes.
     float fade_alpha = 0;
@@ -103,6 +104,11 @@ public:
     // Round 6. After the frame's quick menu is in use: a panel's copy of the
     // frame gets the Quick Menu's cards, as the flat presenter draws them.
     virtual void RetainPanelQuick(RetainedFrame&) {}
+    // The cinema's stereo (2026-12-02): a sealed cinema frame's depth, once the
+    // small read of what the game drew there is back (false until then), and the
+    // separation and convergence the cinema eyes use from now on.
+    virtual bool RetainCinemaDepth(RetainedFrame&, ngb::vr::CinemaDepth&) { return false; }
+    virtual void RetainCinemaStereo(float /*half*/, float /*convergence*/) {}
 #endif
     // the game's side of a call (Peek) and of a frame (QuickPeek), on the title's thread; and given back before
     // the call is drawn -- from then on the backend takes nothing itself

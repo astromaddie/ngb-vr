@@ -93,6 +93,45 @@ namespace ngb::vr
     bool makeCinemaEye(const NativeCamera &native, uint32_t eye, float halfSeparationUnits,
                        float convergenceUnits, NativeCamera &out) noexcept;
 
+    // The cinema's stereo follows each shot's depth. Depths are along the
+    // game camera's view axis in game units, from a small read of the depth
+    // the game drew. Sky (nothing drawn) counts as infinitely far.
+    struct CinemaDepth {
+        float nearUnits = 0, subjectUnits = 0, farUnits = 0;
+        bool farIsSky = false, valid = false;
+        uint32_t samples = 0;
+    };
+    // Depths (sky as +inf) and which of them lie in the picture's middle, to
+    // a near, subject and far depth.
+    CinemaDepth cinemaDepthFrom(const float *depths, const uint8_t *central, std::size_t count) noexcept;
+    struct CinemaStereoLimits {
+        float screenWidthMeters = 3.6f, screenDistanceMeters = 3.0f;
+        float maxHalfUnits = 0.032f;          // half the eye separation at most (game units)
+        float farConvergenceUnits = 3.0f;      // the screen's own distance: wider shots converge no further
+        float crossedDegrees = 0.4f;           // nearest content in front of the screen, at the viewer
+        float uncrossedDegrees = 1.0f;         // furthest content behind it
+    };
+    // Angular disparity at the viewer of a point at a depth; positive behind
+    // the screen. focalX is the game projection's horizontal scale.
+    float cinemaDisparityDegrees(float half, float convergence, float depth, float focalX,
+                                 const CinemaStereoLimits &limits) noexcept;
+    // One shot's separation and convergence: the subject on the screen (no
+    // further than the screen's distance), separation cut until the nearest
+    // and furthest content stay inside the limits.
+    bool cinemaStereoTarget(const CinemaDepth &depth, float focalX, const CinemaStereoLimits &limits,
+                            float &half, float &convergence) noexcept;
+    struct CinemaStereo {
+        uint32_t shot = 0xFFFFFFFFu;
+        bool measured = false;
+        float half = 0, vergence = 0;   // vergence is 1 / convergence
+        float convergence() const noexcept { return vergence > 0 ? 1.0f / vergence : 1e6f; }
+        // Once per display frame. A new shot snaps to its own depth, flat (no
+        // separation) until that depth is read; within a shot it eases over
+        // about 0.4 s, but never past the limits for the depth it has now.
+        void update(uint32_t shotId, const CinemaDepth *depth, float focalX, const CinemaStereoLimits &limits,
+                    float seconds) noexcept;
+    };
+
     // Round 6. Predicted-time presentation. The game's frames carry the
     // monotonic time of the vblank they were made in; each display frame shows
     // the game as it was a delay before its predicted display time.
