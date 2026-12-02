@@ -684,8 +684,84 @@ python3 tools/vr/check_input_log.py /path/to/device-input/logs/run.log \
 
 A pass requires all 37 samples, exact button/axis values, neutral focus loss, rearming, Menu priority and both haptic output bindings. `flag-off.txt` records the preprocessing comparison, and `flat-elf.json` records the flat ABI check. Both temporary Steam titles and their private state were removed; no installed game data or saves were modified.
 
+## Renderer Hitches
+
+Updated 2026-12-02.
+
+The hitches after round 6 were the renderer thread running out of time. That one thread runs the game's batches and redraws both eyes and the HUD layer every display frame. In heavy Chapter 1 views the two together filled it, so the frame the guest had just recorded sat in the queue, the guest's next `FrameWait` blocked and the game dipped into the 40s. Nothing else showed up: no fence waits to speak of, no pipeline builds in Chapter 1, no idle gaps, and the renderer stayed on the big cores. The flat title doesn't hit this because it has no eyes to draw.
+
+### Tracing
+
+`NGB_VR_HITCH_TRACE=<path>` (test only) writes one line per event, `kind start_ns duration_ns a b`, on the monotonic clock:
+
+| Kind | What | a, b |
+| --- | --- | --- |
+| `B` | a game batch on the renderer thread | commands, core |
+| `X` | a display frame's whole service | |
+| `E` | one target in it (eyes 0 and 1, HUD 2) | eye + 16 x core, tape commands |
+| `I` | the renderer idle over 1 ms | |
+| `S` | a present executed (start is the seal time) | duration is record to seal; a is vblank to record |
+| `G` | the guest waiting on the renderer over 0.3 ms | batch id |
+| `F`, `Q`, `P` | a fence wait, queue submit or pipeline build over 0.2 ms | site, eye context |
+| `K` | a matching worker job | |
+| `U`, `V` | renderer or guest thread usage, twice a second | start is the time; then user us, system us, voluntary and involuntary switches, core, kHz, thread id |
+
+`tools/vr/hitch_trace.py <run dir>` reads `trace.txt` and attributes every frame sealed over 20 ms after it was recorded to what the renderer thread did between the two. The flat title writes `B`, `S` and `G` too with `NGB_VR=0`.
+
+### What They Were
+
+Chapter 1, the same walk-and-turn pad script as round 6 (interpolation on throughout), the 64 s of play before the stop. One run each, starting from a cool headset.
+
+| Chapter 1, 64 s | VR before | VR after | Flat |
+| --- | --- | --- | --- |
+| Frames sealed over 20 ms late | 199 (187 a minute) | 39 (37 a minute) | 1 |
+| Hitch episodes (runs of those) | 29 (27 a minute) | 7 (6.6 a minute) | 1 |
+| Worst record to seal | 60.0 ms | 31.2 ms | 30.6 ms |
+| Renderer thread: game batches | 249 ms a second | 306 ms a second | 195 ms a second |
+| Renderer thread: display frames | 436 ms a second | 350 ms a second | none |
+| Renderer thread busy during a hitch | 94% | 92% | |
+| Guest waiting on the renderer | 43 ms a second | 6 ms a second | 0.2 ms a second |
+
+Before, 198 of the 199 late frames spent most of their wait behind display frames and one behind a batch; their spans had a median of 34 ms, 22 of it eye replays and 9 game batches, with no fence, pipeline or idle time in them. Fence waits came to 4.4 ms a second and pipeline builds 0.2. The flat title's one late frame was a 30 ms batch with a 5.6 ms pipeline build in it. Batch time moves around between runs with how heavy the views are; the after run's batches were heavier and it still held 60.
+
+A `perf` profile of the renderer thread during the walk put 70.6% of its time in the eye replays and 22.8% in the game's batches. Inside the replays, 13.5% went to `UploadReused` comparing vertex constants the fixed function shader never reads, 10.5% to copying vertices, indices and constants the left eye had already uploaded, 8.3% to the driver recording, 4.3% to clearing per-draw structures, 4% to copying the header map for each replay and 2.8% to reading the clock per lerped draw. With the fixes the same profile has the eye replays at 51.3%.
+
+### What Changed
+
+All of it is in the VR build only; the flat title's 205 compile commands and its preprocessed `backend.cpp`, `threaded.cpp`, `shaders.cpp`, `texture.cpp`, `hle.cpp`, `cutscene_skip.c` and `pc_menu.c` are byte-identical to `bccabad`.
+
+- Both eyes of a display frame record into one ring epoch, so the right eye draws from the vertices and indices the left eye uploaded (`RetainedDraw::eye_ring`, `eye_voff`).
+- Fixed function eye draws bind whatever vertex constants are already in the ring this epoch instead of comparing 3 KB per draw; only point sizes and programs read them, and those still upload.
+- An eye draw's constants carry its own camera, so they go straight to the ring without the compare and the second copy.
+- The HUD passes and the panel and fade targets skip the tape's other draws before restoring their bytes.
+- The replay assigns the tape's headers over its own map's nodes rather than building a new map per eye.
+- The lerps time themselves once per display frame, not twice per draw.
+
+### Numbers
+
+| Chapter 1 game fps per 15 s | 216-231 | 231-246 | 246-261 | 261-276 | Half-seconds under 59 |
+| --- | --- | --- | --- | --- | --- |
+| VR before | 56.77 | 59.40 | 59.70 | 59.97 | 14 of 120 |
+| VR after | 60.07 | 59.97 | 59.97 | 60.03 | 1 of 120 |
+| Flat | 60.00 | 60.00 | 60.00 | 60.00 | 0 of 120 |
+
+Eyes held 72.00 fps with no missed frames before and after.
+
+| Chapter 1 delay, world display frames | p10 | p25 | Median | p75 | p90 | Max | At or under 30 ms | Moving frames repeating a step |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Before | 23.9 | 25.6 | 26.3 | 33.2 | 53.3 | 82.4 | 70% | 3.1% of 1392 |
+| After | 24.9 | 26.0 | 26.9 | 28.1 | 33.4 | 54.6 | 84% | 1.6% of 1128 |
+
+The before run's delay median was lower than round 6's 55 ms; that run had fewer hitch episodes in its walk. What the fix changes is the tail: the p90 came down from 53 to 33 ms.
+
+The dojo fight with `NGB_CHEATS=1000` (round 7's script, 42 s of combat): the game ran 60.00, 59.73 and 59.87 fps per 15 s, eyes 72 fps with 3 missed, and 6 frames sealed over 20 ms late. Those came from one stall: four eye pipelines built in one display frame (21 ms) the first time a fight effect reached the eyes, with `NGB_D3D_SYNC_COMPILE=1` as all these runs set. I didn't rerun the flat dojo.
+
+### What's Left
+
+The remaining Chapter 1 hitches are the same thing at a smaller size: in those spans the renderer thread is still 92% busy, eye replays (now about 4.9 ms a display frame) on top of the game's batches. The driver's command recording and the per-draw state work are the rest of the eye cost; cutting that further means drawing both eyes in one pass (multiview) or reusing recorded eye commands across display frames, which is a bigger renderer change. Heat matters too: a fourth run back to back reached 86.4 C on the GPU and was stopped by the run script, and before it stopped the fence waits had grown and the game was down to 55 fps.
+
 ## Later Rounds
 
-Round 6 interpolates the world between retained frames at predicted display time; its delay is still longer than a game frame because of renderer-thread spikes. Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; round 6 captured pause and the Quick Menu.
+Round 6 interpolates the world between retained frames at predicted display time; with the renderer hitches cut its delay stays near 26 ms in Chapter 1 play (p90 33 ms). Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; round 6 captured pause and the Quick Menu.
 
 The game camera's angles and height are unchanged. World scale is still a startup override; a live setting remains later work. The reached waterfall and dojo effects are covered, but I haven't established coverage of other water and haze areas from this inventory alone.

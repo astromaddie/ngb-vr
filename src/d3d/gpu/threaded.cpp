@@ -6,6 +6,44 @@ extern "C" volatile int64_t nv2a_vblank_us;   // xboxrecomp nv2a_host.c: when th
 static inline int64_t VrNowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+#include <cstdio>
+#include <cstdlib>
+#include <sched.h>
+#include <sys/resource.h>
+// NGB_VR_HITCH_TRACE (test only): one line per renderer-thread activity, guest
+// wait, Vulkan wait, pipeline build and frame seal, with monotonic times, for
+// attributing renderer hitches. Kinds and fields in docs/VR_ARCHITECTURE.md.
+static FILE* VrTraceFile() {
+    static FILE* file = [] {
+        const char* path = std::getenv("NGB_VR_HITCH_TRACE");
+        FILE* f = path ? std::fopen(path, "w") : nullptr;
+        if (f) std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
+        return f;
+    }();
+    return file;
+}
+extern "C" void ngb_vr_trace(char kind, int64_t start, int64_t duration, long long a, long long b) {
+    if (FILE* f = VrTraceFile()) std::fprintf(f, "%c %lld %lld %lld %lld\n", kind, (long long)start, (long long)duration, a, b);
+}
+// The calling thread's CPU time, switches, core and that core's clock, at most twice a second per caller.
+static void VrTraceUsage(char kind, int64_t& last) {
+    FILE* f = VrTraceFile();
+    if (!f) return;
+    const int64_t now = VrNowNs();
+    if (now - last < 500'000'000) return;
+    last = now;
+    rusage u{};
+    getrusage(RUSAGE_THREAD, &u);
+    const int cpu = sched_getcpu();
+    long khz = 0;
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+    if (FILE* q = std::fopen(path, "r")) { if (std::fscanf(q, "%ld", &khz) != 1) khz = 0; std::fclose(q); }
+    std::fprintf(f, "%c %lld %lld %lld %ld %ld %d %ld %ld\n", kind, (long long)now,
+                 (long long)u.ru_utime.tv_sec * 1000000 + u.ru_utime.tv_usec, (long long)u.ru_stime.tv_sec * 1000000 + u.ru_stime.tv_usec,
+                 u.ru_nvcsw, u.ru_nivcsw, cpu, khz, long(gettid()));
+    std::fflush(f);
+}
 #endif
 // The renderer behind a recording of the title's calls (docs/renderer.md). The title's thread records each call with
 // what the console takes at call time -- the state that changed, the resource headers it names, its indices and
@@ -582,6 +620,18 @@ private:
             std::lock_guard lock(cap_);
             id = Submit();
         }
+#ifdef NGB_VR
+        struct Span {
+            int64_t at = VrTraceFile() ? VrNowNs() : 0; long long id;
+            ~Span() {
+                if (!at) return;
+                const int64_t ns = VrNowNs() - at;
+                if (ns > 300'000) ngb_vr_trace('G', at, ns, id, 0);
+                static thread_local int64_t usage_at = 0;
+                VrTraceUsage('V', usage_at);
+            }
+        } span{.id = (long long)id};
+#endif
 #if XBOX_HAS_VCPU
         static const bool release = std::getenv("NGB_D3D_WAIT_RELEASE") && *std::getenv("NGB_D3D_WAIT_RELEASE") == '1';
         if (release) vcpu_block_begin();
@@ -732,7 +782,9 @@ private:
         auto& tape = *shown;
         vr_draw_at_ = 0;
         State saved = state_;
-        auto heads = std::move(headers_);
+        // The live headers wait in the replay's map while the tape's are
+        // assigned over the last replay's nodes (no allocation each eye).
+        std::swap(headers_, vr_replay_headers_);
         state_ = tape.state;
         headers_ = tape.headers;
         retained_replaying_ = true;
@@ -753,7 +805,7 @@ private:
         }
         retained_replaying_ = false;
         state_ = std::move(saved);
-        headers_ = std::move(heads);
+        std::swap(headers_, vr_replay_headers_);
         // The backend restores its entire suspended frame context, including Peek.
     }
     void RetainedDrawn(Batch* batch) {
@@ -844,6 +896,7 @@ private:
             }
             const int64_t started = VrNowNs();
             VrWork(job);
+            if (VrTraceFile()) ngb_vr_trace('K', started, VrNowNs() - started, 0, 0);
             vr_worker_ns_.fetch_add(uint64_t(VrNowNs() - started), std::memory_order_relaxed);
         }
     }
@@ -1122,13 +1175,13 @@ private:
             inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
             return;
         }
-        const int64_t started = VrNowNs();
         const VrLerpDraw& was = x.draws[size_t(j)];
         const VrLerpDraw& now = y.draws[i];
         const float t = vr_t_;
         if (vr_lerps_.size() < y.draws.size()) vr_lerps_.resize(y.draws.size());
         VrLerped& l = vr_lerps_[i];
         const uint64_t key = VrLerpKey() | 1;
+        const int64_t started = l.key != key ? VrNowNs() : 0;
         if (l.key != key) {
             l.key = key;
             auto lerp = [t](float a, float b) { return a == b ? b : a + (b - a) * t; };
@@ -1182,7 +1235,7 @@ private:
                 vertices = true;
             }
         }
-        vr_replay_ns_ += uint64_t(VrNowNs() - started);
+        if (started) vr_replay_ns_ += uint64_t(VrNowNs() - started);
         inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
         if (vertices) inner_->RetainVertices(nullptr, nullptr, 0);
         for (size_t k = 0; k < 4; k++) state_.transforms[256 + k] = now.w[k];
@@ -1229,7 +1282,12 @@ private:
     }
     void ServiceXr() {
         ngb::vr::service(retained_complete_ ? +[](void* p, const ngb::vr::FrameContext& frame, const ngb::vr::EyeTarget& target) {
+            struct Span {
+                int64_t at = VrTraceFile() ? VrNowNs() : 0; long long eye, cmds = 0;
+                ~Span() { if (at) ngb_vr_trace('E', at, VrNowNs() - at, eye + 16 * sched_getcpu(), cmds); }
+            } span{.eye = (long long)target.eye};
             auto& recorder = *static_cast<Recorded*>(p);
+            if (span.at && recorder.vr_shown_) for (const Batch* batch : recorder.vr_shown_->batches) span.cmds += (long long)batch->cmds.size();
             if (target.eye == ngb::vr::kHudEye) {
                 // Alpha comes from the same HUD draws over black and over white.
                 // The layer has no camera, so it never takes the identity path.
@@ -1348,6 +1406,8 @@ private:
     uint64_t vr_note_ns_ = 0, vr_seal_ns_ = 0, vr_replay_ns_ = 0, vr_pick_ns_ = 0;
     std::vector<std::array<int64_t, 3>> vr_late_;
     double vr_late_split_[3][3] = {};
+    int64_t vr_trace_usage_at_ = 0;
+    std::unordered_map<uint32_t, HeaderCopy> vr_replay_headers_;
 #endif
 
     void Run() {
@@ -1355,13 +1415,22 @@ private:
         for (;;) {
 #ifdef NGB_VR
             if (ngb_vr_enabled()) {
+                const int64_t xr_at = VrTraceFile() ? VrNowNs() : 0;
                 ServiceXr();
+                if (xr_at) {
+                    const int64_t xr_ns = VrNowNs() - xr_at;
+                    if (xr_ns > 200'000) ngb_vr_trace('X', xr_at, xr_ns, 0, 0);
+                    VrTraceUsage('U', vr_trace_usage_at_);
+                }
                 // A steady stream of XR wakeups can prevent the idle timeout.
                 // Still release guest commands and PFIFO progress between eyes.
                 if (cap_.try_lock()) { Release(); cap_.unlock(); }
             }
 #endif
             Batch* b = nullptr;
+#ifdef NGB_VR
+            const int64_t idle_at = VrTraceFile() ? VrNowNs() : 0;
+#endif
             {
                 std::unique_lock lock(m_);
                 if (!cv_.wait_for(lock, kIdleTake, [&] { return stop_ || !queue_.empty()
@@ -1385,8 +1454,15 @@ private:
                 b = queue_.front();
                 queue_.pop_front();
             }
+#ifdef NGB_VR
+            const int64_t exec_at = idle_at ? VrNowNs() : 0;
+            if (idle_at && exec_at - idle_at > 1'000'000) ngb_vr_trace('I', idle_at, exec_at - idle_at, 0, 0);
+#endif
             uint64_t t0 = g_pace_on ? PaceNowUs() : 0;
             ExecuteBatch(*b);
+#ifdef NGB_VR
+            if (exec_at) ngb_vr_trace('B', exec_at, VrNowNs() - exec_at, (long long)b->cmds.size(), sched_getcpu());
+#endif
             if (g_pace_on) {
                 uint64_t t1 = PaceNowUs(), lat = b->handed_us ? t1 - b->handed_us : 0;
                 g_pace.batches++;
@@ -2918,6 +2994,10 @@ private:
                 if (retained_replaying_) {
                     inner_->Present(c.s1);
                     break;
+                }
+                if (VrTraceFile()) {
+                    const int64_t now = VrNowNs();
+                    ngb_vr_trace('S', now, now - c.record_ns, c.record_ns - c.vblank_us * 1000, retain_ ? 1 : 0);
                 }
                 if (retain_) {
                     retained_building_->stamp_ns = c.vblank_us * 1000;

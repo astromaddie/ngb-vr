@@ -30,6 +30,12 @@ struct VulkanBackend::RetainedDraw {
     uint32_t argb = 0;
     VkPipeline pipeline = VK_NULL_HANDLE;
     PipeKey pipeline_key{};
+    // Where the left eye put this draw's vertices and indices in the eye ring,
+    // so the right eye of the same display frame draws from them too.
+    VkBuffer eye_ring = VK_NULL_HANDLE;
+    uint32_t eye_epoch = 0;
+    int eye_slot = -1;
+    VkDeviceSize eye_voff[16] = {}, eye_ioff = 0;
     struct Binding {
         Image image;             // immutable resolved texture, including its palette and pack version
         TextureDesc desc{};
