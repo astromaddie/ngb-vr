@@ -2,11 +2,21 @@
 
 # Ninja Gaiden Black VR for the Steam Frame
 
-This is my VR port of Ninja Gaiden Black (Xbox, 2005) for the Steam Frame. It's a personal project that I'm putting up in case it's useful to someone. Don't expect support or releases.
+This is my VR port of Ninja Gaiden Black (Xbox, 2005) for the Steam Frame. It's a personal project that I'm putting up in case it's useful to someone. Don't expect much support.
 
 It's built on [gamboozino/ngbrecomp](https://github.com/gamboozino/ngbrecomp), a PC port that statically recompiles the game's own code and draws it with a Vulkan renderer. All the hard work of getting the game running natively is theirs. My changes sit on top: a native Linux arm64 build for the Frame, and a VR title that draws the game in stereo through OpenXR. The original README is kept in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md). It covers the flat PC, Android and macOS builds, and its settings, mods and build notes still apply.
 
 The recompiler and Xbox runtime underneath is [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) by sp00nznet, vendored in `xboxrecomp/` with this port's changes.
+
+## Install
+
+Download `NinjaGaidenBlackVR-v0.1.0-SteamFrame-install.zip` from the [latest release](https://github.com/astromaddie/ngb-vr/releases/latest). It's a full build, with nothing from the disc in it. You need your own disc image of the USA Xbox release (title ID `5443000D`). Unzip it and run this on the Frame (Desktop Mode terminal or SSH):
+
+```sh
+bash install-ngb-vr.sh --disc /path/to/your.iso
+```
+
+Or run `bash install-ngb-vr.sh --frame steamos@frame.local --disc /path/to/your.iso` from a computer that can SSH to the Frame. It adds Ninja Gaiden Black and Ninja Gaiden Black VR to your library. Start the flat one once first, since it installs the game files from your disc image. The release notes have the rest.
 
 ## What the Frame build does
 
@@ -28,9 +38,9 @@ The game's camera angles and height stay as they are.
 - Your own copy of the game: the retail USA disc (NTSC-U, title ID `5443000D`). The repo and the packages have no game data in them. The game installs from your disc image the first time it runs.
 - A Linux or WSL machine to build on. The build cross-compiles with Zig 0.16 against Valve's Steam Runtime ARM64 sysroot.
 
-## Building and installing
+## Building from source
 
-The short version, from WSL or Linux:
+The release above is the easy way. The short version, from WSL or Linux:
 
 ```sh
 xboxrecomp/third_party/fetch.sh
