@@ -84,6 +84,18 @@ export NGB_FRAME_SECONDS=300                               # the run ends itself
 
 `RECOMP_PAD_HOST` is the runtime's own virtual SDL pad, so no uinput device is needed.
 
+## The release package
+
+The GitHub release carries both titles in one zip, made from a flat and a VR package of the same clean commit:
+
+```sh
+tools/steam_frame/release/make_release.sh 0.1.0 <NGBFrame package> <NGBFrameVR package> <out dir>
+```
+
+Its `install-ngb-vr.sh` runs on the Frame, or from a computer with `--frame steamos@<host>`. It puts both in `~/Games/NinjaGaidenBlack` and adds `Ninja Gaiden Black` and `Ninja Gaiden Black VR` to the library as ordinary entries under Steam Linux Runtime 4, with no devkit tools. `--disc` writes the image's path to `~/.local/share/NGBFrame/disc-path.txt` (copying it there first when it's outside your home folder, or from a computer). The flat title installs the game files on its first start and the VR one reads them from there, so the flat one has to be started once first. The saves stay in `NGBFrame` and `NGBFrameVR`, the same folders the devkit titles use.
+
+`NGB_FOLDER`, `NGB_NAME` and `NGB_DATA_HOME` give a test install its own folder, entry names and state (through an `XDG_DATA_HOME` launch option), so it can sit next to a real one and be removed with `--uninstall` and its data folder.
+
 ## On the Frame, 2026-12-01
 
 The pipeline on the USA disc (title `5443000D`, `default.xbe` md5 `5544bbbe3f717c49b9428c6a84ef151c`) took 201 s in WSL, unpacking included: 6.0 GB of game files and 89 MB of generated C in 51 files. The package build after it took 110 s and the binary is 30 MB. `xboxrecomp/tools/xiso` doesn't read a .7z, so I pulled the .iso out first (Windows' own `tar.exe` reads 7z). WSL's Python had no pip or venv, so I made the venv with `--without-pip` and unpacked the capstone wheel from PyPI into it; the pipeline then skips its pip step.
