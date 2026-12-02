@@ -93,7 +93,108 @@ struct VulkanBackend::Retained : RetainedFrame {
     int glow = 0;
     GlowFootprintValues footprint;
     bool covered = false;        // an opaque full-screen picture after the last world draw
+    // 2026-12-02: a cinema frame's depth read, pending until its submission is done.
+    VkBuffer probe = VK_NULL_HANDLE;
+    VmaAllocation probe_memory = nullptr;
+    const uint8_t* probe_data = nullptr;
+    VkFence probe_fence = VK_NULL_HANDLE;
+    VkFormat probe_format = VK_FORMAT_UNDEFINED;
+    bool probe_done = false;
+    ngb::vr::CinemaDepth cinema_depth;
 };
+
+// The cinema's depth grid: 48 by 32 single texels of the game's own depth.
+constexpr uint32_t kProbeColumns = 48, kProbeRows = 32;
+
+void VulkanBackend::CinemaProbe(Retained& frame) {
+    uint64_t key = 0;
+    for (const auto& draw : frame.draws)
+        if (!draw.extra && draw.primary && draw.fixed_camera && draw.depth_target && draw.native.view == frame.camera.view) {
+            key = draw.depth_target; break;
+        }
+    auto it = key ? targets_.find(key) : targets_.end();
+    if (it == targets_.end()) return;
+    Image& depth = it->second.img;
+    static bool told = false;
+    if (!depth.image || !depth.depth || depth.samples != 1 || depth.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        if (!told) std::fprintf(stderr, "[xr-cinema] no depth read: samples=%u layout=%d\n", depth.samples, int(depth.layout));
+        told = true;
+        return;
+    }
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = VkDeviceSize(kProbeColumns) * kProbeRows * 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(vma_, &bci, &aci, &frame.probe, &frame.probe_memory, &info) != VK_SUCCESS) {
+        frame.probe = VK_NULL_HANDLE;
+        return;
+    }
+    frame.probe_data = static_cast<const uint8_t*>(info.pMappedData);
+    Begin();
+    EndRendering();
+    const auto layout = depth.layout;
+    Barrier(depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy regions[kProbeColumns * kProbeRows]{};
+    for (uint32_t r = 0; r < kProbeRows; ++r) for (uint32_t c = 0; c < kProbeColumns; ++c) {
+        auto& region = regions[r * kProbeColumns + c];
+        region.bufferOffset = VkDeviceSize(r * kProbeColumns + c) * 4;
+        region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        region.imageOffset = {int32_t((c * 2 + 1) * depth.w / (kProbeColumns * 2)), int32_t((r * 2 + 1) * depth.h / (kProbeRows * 2)), 0};
+        region.imageExtent = {1, 1, 1};
+    }
+    d_.vkCmdCopyImageToBuffer(cmd_, depth.image, depth.layout, frame.probe, kProbeColumns * kProbeRows, regions);
+    Barrier(depth, layout);
+    // This frame's own submission (Present's EndFrame) signals this fence.
+    frame.probe_fence = fence_;
+    frame.probe_format = depth.format;
+}
+
+void VulkanBackend::CinemaProbeFree(Retained& frame) {
+    if (!frame.probe) return;
+    if (!frame.probe_done && frame.probe_fence) d_.vkWaitForFences(dev_, 1, &frame.probe_fence, VK_TRUE, 1000000000ull);
+    vmaDestroyBuffer(vma_, frame.probe, frame.probe_memory);
+    frame.probe = VK_NULL_HANDLE;
+    frame.probe_memory = nullptr;
+    frame.probe_data = nullptr;
+}
+
+bool VulkanBackend::RetainCinemaDepth(RetainedFrame& handle, ngb::vr::CinemaDepth& out) {
+    auto& frame = static_cast<Retained&>(handle);
+    if (!frame.probe_done) {
+        if (!frame.probe || d_.vkGetFenceStatus(dev_, frame.probe_fence) != VK_SUCCESS) return false;
+        frame.probe_done = true;
+        vmaInvalidateAllocation(vma_, frame.probe_memory, 0, VK_WHOLE_SIZE);
+        // D3D's row-vector projection: d = (z P10 + P14) / (z P11 + P15).
+        const auto& p = frame.camera.projection;
+        float depths[kProbeColumns * kProbeRows];
+        uint8_t central[kProbeColumns * kProbeRows];
+        for (uint32_t i = 0; i < kProbeColumns * kProbeRows; ++i) {
+            float d;
+            if (frame.probe_format == VK_FORMAT_D24_UNORM_S8_UINT) {
+                uint32_t v; std::memcpy(&v, frame.probe_data + size_t(i) * 4, 4);
+                d = float(v & 0xFFFFFFu) / 16777215.0f;
+            } else std::memcpy(&d, frame.probe_data + size_t(i) * 4, 4);
+            const float below = d * p[11] - p[10];
+            depths[i] = d >= 1.0f - 2.0f / 16777215.0f ? std::numeric_limits<float>::infinity() :
+                std::abs(below) > 1e-12f ? (p[14] - d * p[15]) / below : -1.0f;
+            const uint32_t c = i % kProbeColumns, r = i / kProbeColumns;
+            central[i] = c >= kProbeColumns / 5 && c < kProbeColumns * 4 / 5 && r >= kProbeRows / 6 && r < kProbeRows * 5 / 6;
+        }
+        frame.cinema_depth = ngb::vr::cinemaDepthFrom(depths, central, kProbeColumns * kProbeRows);
+        static unsigned told = 0;
+        if (told++ % 60 == 0)
+            std::fprintf(stderr, "[xr-cinema] depth frame=%u shot=%u near=%.3f subject=%.3f far=%.3f sky=%d samples=%u planes=%.3f..%.3f\n",
+                frame.present, frame.shot, frame.cinema_depth.nearUnits, frame.cinema_depth.subjectUnits,
+                frame.cinema_depth.farUnits, int(frame.cinema_depth.farIsSky), frame.cinema_depth.samples,
+                -p[14] / p[10], (p[14] - p[15]) / (p[11] - p[10]));
+        CinemaProbeFree(frame);
+    }
+    out = frame.cinema_depth;
+    return out.valid;
+}
 
 void VulkanBackend::RetainExtra(const State& s, uint32_t prim, uint32_t count,
                                 const uint8_t* indices, const VrBounds& bounds) {
@@ -455,6 +556,8 @@ void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
         }
         frame.cut = cut;
         if (cut && frame.world) ++seal_cuts_;
+        if (cut) ++seal_shot_;
+        frame.shot = seal_shot_;
         seal_world_ = frame.world; seal_present_ = frame.present_as; seal_camera_ = frame.camera;
         static uint8_t told = 255;
         if (ngb_vr_enabled() && (frame.present_as != told || frame.present % 120 == 0))
@@ -484,6 +587,7 @@ void VulkanBackend::RetainSeal(RetainedFrame& handle, const Surface& front) {
     }
     for (auto& [key, target] : targets_) if (!(key & kReplayBits))
         target.eye_dependent = frame.scene_targets.count(key) != 0;
+    if (frame.present_as == kPresentCinema && frame.has_camera) CinemaProbe(frame);
     if (ngb_vr_enabled() && frame.present % 120 == 0)
         std::fprintf(stderr, "[xr] native camera frame=%u available=%d groups=%zu vertices=%llu projection=%g,%g,%g,%g\n",
             frame.present, frame.has_camera, cameras.size(), (unsigned long long)most,
@@ -692,6 +796,7 @@ void VulkanBackend::RetainDiscard(std::unique_ptr<RetainedFrame> handle) {
     if (retaining_ == &frame) retaining_ = nullptr;
     RetireRetainedHistory(frame.baseline);
     if (frame.reference.image) Retire(frame.reference);
+    CinemaProbeFree(frame);
 }
 
 VkImageView VulkanBackend::BindRetainedTexture(const State& s, int stage, TexInfo& info, bool& from_target) {

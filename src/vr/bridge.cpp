@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 namespace ngb::vr
 {
@@ -86,6 +87,87 @@ namespace ngb::vr
         for (float v : out.view) if (!std::isfinite(v)) return false;
         for (float v : out.projection) if (!std::isfinite(v)) return false;
         return true;
+    }
+
+    CinemaDepth cinemaDepthFrom(const float* depths, const uint8_t* central, std::size_t count) noexcept {
+        CinemaDepth out;
+        std::vector<float> all, middle;
+        std::size_t sky = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float z = depths[i];
+            if (!(z > 0)) continue;   // behind the camera or not a number: not a sample
+            if (!std::isfinite(z)) { ++sky; continue; }
+            all.push_back(z);
+            if (central && central[i]) middle.push_back(z);
+        }
+        out.samples = uint32_t(all.size() + sky);
+        if (all.size() < 8) return out;
+        std::sort(all.begin(), all.end());
+        std::sort(middle.begin(), middle.end());
+        auto at = [](const std::vector<float>& v, float q) { return v[std::min(v.size() - 1, std::size_t(q * float(v.size())))]; };
+        // The nearest few percent can be a stray edge; the subject is what
+        // fills the middle of the picture.
+        out.nearUnits = at(all, 0.02f);
+        out.subjectUnits = middle.size() >= 8 ? at(middle, 0.5f) : at(all, 0.5f);
+        out.farUnits = at(all, 0.98f);
+        out.farIsSky = sky * 50 > out.samples;
+        out.valid = true;
+        return out;
+    }
+
+    float cinemaDisparityDegrees(float half, float convergence, float depth, float focalX,
+                                 const CinemaStereoLimits& limits) noexcept {
+        // R - L in NDC is 2 h f (1/C - 1/z); the picture spans the screen's
+        // width, seen from its distance.
+        const float inverse = std::isfinite(depth) && depth > 0 ? 1.0f / depth : 0.0f;
+        const float ndc = 2.0f * half * focalX * (1.0f / convergence - inverse);
+        return std::atan(0.5f * ndc * limits.screenWidthMeters / limits.screenDistanceMeters) * 57.29578f;
+    }
+
+    namespace {
+        // Radians at the viewer per unit of h (1/C - 1/z).
+        float cinemaGain(float focalX, const CinemaStereoLimits& limits) noexcept {
+            return limits.screenWidthMeters * focalX / limits.screenDistanceMeters;
+        }
+        // The largest half separation, at most h, that keeps a depth range in the limits.
+        float cinemaFit(float h, float vergence, const CinemaDepth& depth, float gain, const CinemaStereoLimits& limits) noexcept {
+            const float crossed = 1.0f / depth.nearUnits - vergence;
+            const float uncrossed = vergence - (depth.farIsSky ? 0.0f : 1.0f / depth.farUnits);
+            if (crossed > 0) h = std::min(h, limits.crossedDegrees / 57.29578f / (gain * crossed));
+            if (uncrossed > 0) h = std::min(h, limits.uncrossedDegrees / 57.29578f / (gain * uncrossed));
+            return std::max(h, 0.0f);
+        }
+    }
+
+    bool cinemaStereoTarget(const CinemaDepth& depth, float focalX, const CinemaStereoLimits& limits,
+                            float& half, float& convergence) noexcept {
+        if (!depth.valid || !(depth.nearUnits > 0) || !(depth.subjectUnits > 0) || !(depth.farUnits > 0) ||
+            !std::isfinite(focalX) || focalX <= 0)
+            return false;
+        convergence = std::clamp(std::min(depth.subjectUnits, limits.farConvergenceUnits), 0.01f, 1e5f);
+        half = cinemaFit(limits.maxHalfUnits, 1.0f / convergence, depth, cinemaGain(focalX, limits), limits);
+        return std::isfinite(half) && std::isfinite(convergence);
+    }
+
+    void CinemaStereo::update(uint32_t shotId, const CinemaDepth* depth, float focalX, const CinemaStereoLimits& limits,
+                              float seconds) noexcept {
+        float h = 0, c = 0;
+        const bool target = depth && cinemaStereoTarget(*depth, focalX, limits, h, c);
+        if (shotId != shot) {
+            shot = shotId;
+            measured = false;
+            half = 0;
+        }
+        if (!target) return;
+        if (!measured) {
+            half = h; vergence = 1.0f / c; measured = true;
+            return;
+        }
+        const float a = 1.0f - std::exp(-std::clamp(seconds, 0.0f, 0.2f) / 0.4f);
+        half += (h - half) * a;
+        vergence += (1.0f / c - vergence) * a;
+        // Easing never holds more depth than the limits allow now (a dolly in).
+        half = std::min(half, cinemaFit(half, vergence, *depth, cinemaGain(focalX, limits), limits) * 1.0001f);
     }
 
     bool visibleSphere(const NativeCamera& camera, const std::array<float,4>& sphere) noexcept {

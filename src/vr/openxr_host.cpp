@@ -1096,14 +1096,16 @@ public:
         hud_plan.present = plan.present; hud_plan.world = plan.world; hud_plan.fade = plan.fade; hud_plan.fadeWhite = plan.fadeWhite;
         hud_plan.generation = plan.generation;
         // The HUD is drawn once per retained game frame; the compositor keeps
-        // showing the last released image in between. So are the panel and the
-        // cinema, whose pictures don't depend on the head.
+        // showing the last released image in between. So is the panel, whose
+        // picture doesn't depend on the head. The cinema is drawn every display
+        // frame (2026-12-02): within a shot it shows the game part of the way
+        // between two frames, as the world does, so 60 Hz and 30 Hz cutscenes
+        // move evenly at 72 Hz.
         const bool hud_draw = m_hud.swapchain && hud_plan.show &&
             (!hud_valid || hud_plan.generation != hud_drawn || rendered.diagnosticCapture);
         const bool flat = shown == kPanel || shown == kMovie;
         const bool panel_draw = flat && (!panel_valid || panel_drawn != plan.generation || rendered.diagnosticCapture);
-        const bool eyes_draw = shown == kWorld || (flat && plan.world) ||
-            (shown == kCinema && (!cinema_valid || cinema_drawn != plan.generation || rendered.diagnosticCapture));
+        const bool eyes_draw = shown == kWorld || (flat && plan.world) || shown == kCinema;
         struct Job { Eye* eye; uint32_t id; };
         std::vector<Job> jobs;
         if (!fade_written) jobs.push_back({&m_fade, ngb::vr::kFadeEye});

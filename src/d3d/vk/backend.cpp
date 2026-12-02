@@ -791,6 +791,8 @@ public:
         if (camera) show_camera_ = *camera;
     }
     void RetainPanelQuick(RetainedFrame&) override;
+    bool RetainCinemaDepth(RetainedFrame&, ngb::vr::CinemaDepth&) override;
+    void RetainCinemaStereo(float half, float convergence) override { cinema_half_ = half; cinema_convergence_ = convergence; }
     void RetainVertices(const uint8_t* base, const uint8_t* bytes, size_t size) override {
         vertex_base_ = base; vertex_bytes_ = bytes; vertex_size_ = size;
     }
@@ -925,6 +927,12 @@ private:
     uint8_t seal_present_ = 0;
     ngb::vr::NativeCamera seal_camera_;
     uint64_t seal_cuts_ = 0;
+    uint32_t seal_shot_ = 0;
+    // 2026-12-02: the cinema's depth, read from a small grid of the game's own
+    // depth at seal, and the stereo the cinema eyes use (set once per display frame).
+    void CinemaProbe(Retained& frame);
+    void CinemaProbeFree(Retained& frame);
+    float cinema_half_ = 0.032f, cinema_convergence_ = 3.0f;
     std::unordered_map<uint32_t, uint32_t> retained_query_expected_;
     RetainedHistory canonical_history_;
     RetainedSubmission other_submission_;

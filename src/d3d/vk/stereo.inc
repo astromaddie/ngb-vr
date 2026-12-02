@@ -207,7 +207,8 @@ bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
     // Round 6: the main camera's draws are seen from the camera part of the way
     // between two retained frames. Each draw's own camera stays the source of
     // its programmable correction (makeClipCorrection).
-    const auto& shown = show_camera_on_ && !cinema && draw.native.view == retained_replay_->camera.view &&
+    // The cinema's eyes follow the same shown camera (2026-12-02).
+    const auto& shown = show_camera_on_ && draw.native.view == retained_replay_->camera.view &&
         draw.native.projection == retained_replay_->camera.projection ? show_camera_ : draw.native;
     if (draw.extra) {
         bool admitted=false, parent=false;
@@ -223,17 +224,10 @@ bool VulkanBackend::PrepareEyeDraw(const RetainedDraw& draw) {
     if (!eye_camera_cached_ || draw.native.view != last_native_camera_.view ||
         draw.native.projection != last_native_camera_.projection) {
         if (cinema) {
-            // Round 8: the stereo cinema. Each eye is the game's camera 32 mm to
-            // its side, converged at the screen's 3 m; the layer places it.
-            static const float separation = [] {
-                const char* v = std::getenv("NGB_VR_CINEMA_SEPARATION");
-                return v ? std::clamp(float(std::atof(v)), 0.0f, 0.2f) : 0.064f;
-            }();
-            static const float distance = [] {
-                const char* v = std::getenv("NGB_VR_CINEMA_DISTANCE");
-                return v ? std::clamp(float(std::atof(v)), 1.0f, 20.0f) : 3.0f;
-            }();
-            if (!ngb::vr::makeCinemaEye(draw.native, eye_target_->eye, 0.5f * separation * scale, distance * scale, draw_eye_camera_))
+            // The stereo cinema. Each eye is the game's camera moved to its side,
+            // with the separation and convergence this display frame's shot asked
+            // for (RetainCinemaStereo); the layer places it.
+            if (!ngb::vr::makeCinemaEye(shown, eye_target_->eye, cinema_half_, cinema_convergence_, draw_eye_camera_))
                 ngb_renderer_fatal("The native camera could not produce a cinema eye.");
         } else if (!ngb::vr::makeNativeEye(shown, eye_origin_, eye_frame_->views.eyes[eye_target_->eye], scale, draw_eye_camera_))
             ngb_renderer_fatal("The native camera could not produce a finite eye view.");

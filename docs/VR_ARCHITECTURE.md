@@ -760,6 +760,74 @@ The dojo fight with `NGB_CHEATS=1000` (round 7's script, 42 s of combat): the ga
 
 The remaining Chapter 1 hitches are the same thing at a smaller size: in those spans the renderer thread is still 92% busy, eye replays (now about 4.9 ms a display frame) on top of the game's batches. The driver's command recording and the per-draw state work are the rest of the eye cost; cutting that further means drawing both eyes in one pass (multiview) or reusing recorded eye commands across display frames, which is a bigger renderer change. Heat matters too: a fourth run back to back reached 86.4 C on the GPU and was stopped by the run script, and before it stopped the fence waits had grown and the game was down to 55 fps.
 
+## First Headset Test Fixes
+
+Updated 2026-12-02.
+
+The first wear of the full build found three things: D-pad Up didn't open the Quick Menu, cutscenes juddered, and some close-ups had far too much depth. Play itself is unchanged.
+
+### Quick Menu On
+
+The Quick Menu is the port's own D-pad carousel, and `quick_menu_scale = 0` turns it off. That's the flat default, and the VR title inherited it. The VR title now defaults to 100 (`src/launcher.c`, only under `NGB_VR`). Its settings files get `vr_defaults = 1`; a VR settings file without it that has `quick_menu_scale = 0` written in gets 100 once, because the flat default wrote that 0 into every file whether anyone chose it or not. A 0 saved after that is a choice and stays. `quick_menu_freeze` was already on by default and nothing else gates the menu in VR.
+
+The real `NGBFrameVR` settings file has only three lines, none of them the Quick Menu, so it gets the new default directly. A private test title with a copy of it, launched through Steam with no settings override, logged `[QUICK] menu open category=1` when the scripted D-pad Up arrived in Chapter 1 play, paused the game, drew the cards on the panel (`quick menu cards on the panel`) over the dimmed world for 12 s, and closed on B. My timed captures landed after it had closed, so this round's evidence for it is the log, not a picture; round 6's `r6-ab/review/xr-122493215365456-review.png` shows the same panel path with the cards.
+
+### Cutscene Cadence
+
+The cinema used to be drawn once per game frame from the newest retained frame and held in the swapchain in between. At 72 Hz that shows 60 Hz content with every sixth display frame repeated, and a 30 Hz stretch in a 2-2-1 pattern. Now the cinema goes through round 6's presentation clock like the world: it's drawn every display frame, from the shown camera part of the way between two retained frames, with the draws lerped as in play. A pair never blends across a cut: besides round 8's mark (camera turn over 0.35 or move over 1.5 units, or a scene change), each sealed frame carries a shot number that counts cuts, and a pair from two shots shows the newer frame as drawn. The cinema quad itself is placed once per scene and each eye's layer view is rebuilt from that frame's eye position every display frame, so the screen stays put; nothing there was adding judder.
+
+| Cinema, two cutscenes, 18 shots | After |
+| --- | --- |
+| Display frames in the cinema | 1494 |
+| Picks: blend, cut, matching, starved | 1436, 20, 30, 8 |
+| The same picture twice in a row | 1 of 1465 |
+| Moving: repeated steps, step spread (median CV) | 1.0% of 1260, 0.018 |
+| Turning: repeated steps, step spread | 1.1% of 1080, 0.016 |
+
+The before run was cut off by the runtime ending the session 12 s in (the headset left focus), and the shared-device rule says wait 20 minutes, so I haven't measured round 8's cinema cadence the same way. Round 6's world numbers with interpolation off (19.6 to 29.9% repeated steps, spread 0.45 to 0.71) are the same drawing pattern. Drawing the cinema eyes every display frame costs what world eyes cost, now per display frame rather than per game frame; round 8 measured 7.17 ms for both cinema eyes. The run's eyes missed 3 display frames around the second cutscene and none in the first. `NGB_VR_INTERP_OFF_FILE` turns the blending off for the cinema too. The cadence log has three more columns: the shot, the half separation and the convergence. `cine_cadence.py` in the scratch run directory measures it. I didn't capture a mid-blend cinema frame this round: the captures I'd scheduled for the cutscene landed during the prologue panel.
+
+### Cinema Depth
+
+The cinema's eyes are the game camera moved half the separation to each side, with the picture shifted so the convergence distance sits on the screen (`makeCinemaEye`). Round 8 fixed those at 32 mm and 3 m. Now they follow each shot's depth.
+
+At seal, a cinema frame copies a 48 by 32 grid of single texels from the game's own depth target into a small host buffer, in the canonical submission. The cinema eyes are the same camera a few centimetres over, so it's the depth they draw. The buffer is read once that submission's fence has signalled, which is normally before the frame is first shown (the presentation delay is about 27 ms). The depths are linearised with the frame's own projection; nothing drawn (a cleared 1.0) counts as infinitely far. `cinemaDepthFrom` takes the 2nd percentile as the nearest content, the median of the middle of the picture as the subject and the 98th percentile as the furthest.
+
+`cinemaStereoTarget` converges on the subject, but never further than the screen's 3 m, so wide shots keep round 8's look. Then it cuts the separation until the nearest content is at most 0.4 degrees in front of the screen and the furthest at most 1.0 degree behind it, measured at the viewer: the cinema is 3.6 m wide at 3 m, so a point at depth z sits at `atan(1.2 h f (1/C - 1/z))` with f the game's horizontal projection scale. The 1.0 degree is the usual comfort budget and stays under the 1.2 degrees where a 64 mm eye pair would start to diverge on a 3 m screen. The crossed budget is smaller because the cutscene's 2D is drawn at screen depth, and the playbook's rule is to keep the scene behind the screen or the 2D in front of the nearest content. Separation never goes over 32 mm.
+
+`CinemaStereo` changes it per display frame. Within a shot it eases toward the target with a 0.4 s time constant, but the separation is cut at once if the depth it has now would break a limit (a dolly in). A new shot snaps to its own depth; until that shot's depth is read it's flat (no separation). I didn't count how often that happened. `NGB_VR_CINEMA_ADAPT=0` keeps round 8's fixed stereo and `NGB_VR_CINEMA_FIXED_FILE` does that while the file exists. `NGB_VR_CINEMA_SEPARATION` is now the maximum.
+
+`[xr-cinema]` logs each shot and once a second: the depth, the separation, the convergence, and what the nearest, subject and furthest content measure in degrees now and with round 8's fixed stereo, from the same depth. From the run (negative is in front of the screen):
+
+| Shot | Near, subject, far (units) | Round 8: near, far | Now: half separation, convergence | Now: near, far |
+| --- | --- | --- | --- | --- |
+| Wide, the cliff | 3.4, 13.9, 3532 | +0.10, +0.94 | 32 mm, 3 m | +0.10, +0.94 |
+| Close-up | 0.77, 1.07, 6.7 | -3.79, +0.72 | 9.0 mm, 1.07 | -0.40, +0.87 |
+| Same shot, later | 0.71, 3.0, 6.6 | -4.19, +0.71 | 4.1 mm, 1.66 | -0.40, +0.23 |
+| Long lens | 19.7, 28.9, 32.1 | +4.39, +4.69 | 6.8 mm, 3 m | +0.94, +1.00 |
+| Near rock, sky | 1.5, 11.3, 3570 | -0.92, +0.93 | 13.9 mm, 3 m | -0.40, +0.40 |
+
+The long-lens shot was the worst one in round 8: the game's narrow field of view magnifies disparity, and at 4.7 degrees behind the screen your eyes would have to diverge. These numbers come from the game's depth and the eye maths; host checks tie the formula to the cinema eyes' own projected positions. I didn't get the before and after image captures of the close-up and the wide shot that would measure them from the pictures: the after run's captures were timed wrong, and the before run was stopped by the runtime. `NGB_VR_CAPTURE_SHOTS=1` (test only) now captures 45 display frames into every cinema shot, so the next pair of runs captures the same shots with and without adaptation, and `disparity.py` in the scratch directory measures the pictures.
+
+### Play and Cost
+
+Chapter 1 play in the same run, between the second cutscene and the Quick Menu and after it closed:
+
+| Chapter 1 play | 437fb79 | Now |
+| --- | --- | --- |
+| Game fps | 59.97 to 60.07 per 15 s | 59.7 and 59.4 over the two windows |
+| Eye fps | 72.00 | 71.99 to 72.0 |
+| Delay median, p90 | 26.9, 33.4 ms | 27.4, 39.9 ms and 26.9, 39.0 ms |
+
+The run missed 36 display frames in all: 4 at the load into Chapter 1, 3 around the second cutscene and 29 around the two capture readbacks at the end. The depth read happens only for cinema frames. The play windows here are shorter than the hitch round's 15 s windows and come from one run, so the p90 difference isn't separable from run to run variation yet.
+
+### Checks
+
+The host checks cover the disparity formula against the cinema eyes, a close-up and a wide shot's targets and limits, snapping at a cut, easing within a shot and the immediate cut on a dolly in. They pass 3/3. With `NGB_VR=OFF` all 205 flat compile commands match `437fb79` and the preprocessed `launcher.c`, `backend.cpp`, `threaded.cpp`, `hle.cpp`, `shaders.cpp`, `texture.cpp`, `cutscene_skip.c` and `pc_menu.c` are byte-identical.
+
+### Still Open
+
+A Quick Menu picture as seen, the measured round 8 cinema cadence, a mid-blend cinema capture and the image-measured close-up and wide disparities, all from the next device runs with `NGB_VR_CAPTURE_SHOTS=1`. 30 Hz stretches haven't been looked at separately; the log showed only one repeated picture in 1465 cinema display frames.
+
 ## Later Rounds
 
 Round 6 interpolates the world between retained frames at predicted display time; with the renderer hitches cut its delay stays near 26 ms in Chapter 1 play (p90 33 ms). Round 7 put the HUD on its own layer; the bow crosshair still needs a device capture. Round 8 latched menus, movies and cutscenes onto a world-locked panel and a stereo cinema with one shared fade; round 6 captured pause and the Quick Menu.
